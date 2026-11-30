@@ -156,6 +156,10 @@ async def get_project_wise_balance_summary(user: User = Depends(get_current_user
         for st in (wo.get("stages") or []):
             released += sum(_f(p.get("approved_amount")) for p in (st.get("payment_requests") or [])
                             if p.get("status") == _STAGE_PAID_STATUS)
+            # Nov 30 2026 — part payments on a RAB still in the Accountant's
+            # queue are paid too (routes.projects.rab_partial_paid).
+            released += sum(max(0.0, _f(p.get("partial_paid_amount"))) for p in (st.get("payment_requests") or [])
+                            if p.get("status") == "planning_approved")
             released += advance_by_stage.get(st.get("stage_id"), 0.0)
         owed = _f(wo.get("total_value")) - released
         if owed > 0.5:

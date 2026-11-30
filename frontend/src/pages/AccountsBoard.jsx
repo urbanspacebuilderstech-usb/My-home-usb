@@ -4724,7 +4724,8 @@ function ApprovalsTab() {
     material_total: materialCards.total,
     labour_count: filteredLabour.length + filteredWoStagePayments.length,
     labour_total: filteredLabour.reduce((sum, x) => sum + (x.total_amount || 0), 0)
-                 + filteredWoStagePayments.reduce((sum, x) => sum + (x.amount || 0), 0),
+                 // A part-paid RAB still owes only its balance (Nov 30 2026).
+                 + filteredWoStagePayments.reduce((sum, x) => sum + ((x.is_partially_paid ? x.outstanding : x.amount) || 0), 0),
     vendor_count: filteredVendor.length,
     vendor_total: filteredVendor.reduce((sum, x) => sum + (x.amount || 0), 0),
     petty_cash_count: filteredPettyCash.length,

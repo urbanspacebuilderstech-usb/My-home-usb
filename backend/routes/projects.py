@@ -8935,9 +8935,7 @@ def _resync_wo_stage_progress(wo: dict) -> bool:
     """
     changed = False
     for stage in wo.get("stages") or []:
-        prs = stage.get("payment_requests") or []
-        released = sum(float(p.get("approved_amount") or 0) for p in prs if p.get("status") == "approved")
-        pending = sum(float(p.get("amount") or 0) for p in prs if p.get("status") in ("requested", "pm_approved", "qc_approved", "planning_approved"))
+        released, pending = stage_payment_rollups(stage)
         if abs(float(stage.get("amount_released") or 0) - released) > 0.5 or abs(float(stage.get("amount_pending") or 0) - pending) > 0.5:
             stage["amount_released"] = released
             stage["amount_pending"] = pending
@@ -9387,8 +9385,7 @@ async def wo_request_stage_payment(project_id: str, work_order_id: str, stage_id
                 stage["payment_requests"] = []
             
             # Calculate already released + pending amounts
-            released = sum(pr.get("approved_amount", 0) for pr in stage["payment_requests"] if pr.get("status") == "approved")
-            pending = sum(pr.get("amount", 0) for pr in stage["payment_requests"] if pr.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+            released, pending = stage_payment_rollups(stage)
             stage_total = stage.get("amount", 0)
             balance = stage_total - released - pending
             # Hard cap: SE can raise multiple RABs but the sum across all
@@ -10274,8 +10271,7 @@ async def create_multi_stage_rab(
         }
         st.setdefault("payment_requests", []).append(pr)
         # Refresh per-stage counters
-        st["amount_released"] = sum(p.get("approved_amount", 0) for p in st["payment_requests"] if p.get("status") == "approved")
-        st["amount_pending"] = sum(p.get("amount", 0) for p in st["payment_requests"] if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+        st["amount_released"], st["amount_pending"] = stage_payment_rollups(st)
         if st.get("status") == "pending":
             st["status"] = "in_progress"
             st["stage_status"] = "in_progress"
@@ -11257,8 +11253,7 @@ async def _find_pr_and_update(work_order_id: str, stage_id: str, request_id: str
     # Refresh per-stage counters for every stage in the WO — siblings may live
     # in other stages so we can't restrict the recomputation to target_stage.
     for st in wo.get("stages") or []:
-        st["amount_released"] = sum(p.get("approved_amount", 0) for p in st.get("payment_requests", []) if p.get("status") == "approved")
-        st["amount_pending"] = sum(p.get("amount", 0) for p in st.get("payment_requests", []) if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+        st["amount_released"], st["amount_pending"] = stage_payment_rollups(st)
 
     await db.project_work_orders.update_one(
         {"work_order_id": work_order_id},
@@ -11382,10 +11377,7 @@ async def edit_stage_payment_request(
     # Refresh rollups on every affected stage
     affected = [target_stage] + ([new_stage] if new_stage else [])
     for st in affected:
-        st["amount_pending"] = sum(
-            float(p.get("amount", 0)) for p in (st.get("payment_requests") or [])
-            if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"]
-        )
+        st["amount_pending"] = stage_payment_rollups(st)[1]
 
     await db.project_work_orders.update_one(
         {"work_order_id": work_order_id, "project_id": project_id},
@@ -12084,7 +12076,9 @@ async def addition_income_trace(project_id: str, user: User = Depends(get_curren
 async def accountant_labour_payments(status: str = "pending", user: User = Depends(get_current_user)):
     """Accountant queue: stage payment requests forwarded by Planning.
     status:
-      - pending  → planning_approved (awaiting accountant action)
+      - pending  → planning_approved (awaiting accountant action, part-paid
+                   ones included; each row says `is_partially_paid`)
+      - partial  → planning_approved bills already part-paid (Nov 30 2026)
       - released → approved (already paid)
       - all      → both pending and released (Feb 20 2026)
     """
@@ -12093,6 +12087,7 @@ async def accountant_labour_payments(status: str = "pending", user: User = Depen
 
     target_statuses = {
         "pending": ["planning_approved"],
+        "partial": ["planning_approved"],
         "released": ["approved"],
         "all": ["planning_approved", "approved"],
     }.get(status, ["planning_approved"])
@@ -12141,13 +12136,16 @@ async def accountant_labour_payments(status: str = "pending", user: User = Depen
                         continue
                     # Collect ALL siblings (regardless of status) for breakdown.
                     siblings = []
+                    group_prs = []
                     pending_amount = 0.0
+                    group_partial = 0.0
                     primary_pr = None
                     primary_stage = None
                     for st2 in wo.get("stages", []):
                         for pr2 in st2.get("payment_requests", []) or []:
                             if pr2.get("rab_group_id") != group_id:
                                 continue
+                            group_prs.append(pr2)
                             sb = {
                                 "request_id": pr2.get("request_id"),
                                 "stage_id": st2.get("stage_id"),
@@ -12155,10 +12153,15 @@ async def accountant_labour_payments(status: str = "pending", user: User = Depen
                                 "amount": float(pr2.get("amount", 0) or 0),
                                 "status": pr2.get("status"),
                                 "released_amount": float(pr2.get("approved_amount", 0) or 0) if pr2.get("status") == "approved" else 0.0,
+                                "partial_paid": rab_partial_paid(pr2),
                             }
                             siblings.append(sb)
                             if pr2.get("status") in target_statuses:
-                                pending_amount += sb["amount"]
+                                # What is still to release; the full figure
+                                # when nothing has been part-paid.
+                                pending_amount += (rab_outstanding_amount(pr2)
+                                                   if pr2.get("status") == "planning_approved" else sb["amount"])
+                                group_partial += sb["partial_paid"]
                                 if primary_pr is None:
                                     primary_pr = pr2
                                     primary_stage = st2
@@ -12166,7 +12169,7 @@ async def accountant_labour_payments(status: str = "pending", user: User = Depen
                         primary_pr = pr
                         primary_stage = stage
                     emitted_groups.add(grp_key)
-                    released_total = sum(p.get("approved_amount", 0) for p in primary_stage.get("payment_requests", []) if p.get("status") == "approved")
+                    released_total = stage_payment_rollups(primary_stage)[0]
                     stage_total = primary_stage.get("amount", 0)
                     # Feb 20 2026 — `amount` now reflects the FULL bill total
                     # (sum of all siblings) so the Accountant Queue layout
@@ -12213,12 +12216,12 @@ async def accountant_labour_payments(status: str = "pending", user: User = Depen
                         # row layout to show 2-STAGE BILL badge + breakdown).
                         "is_multi_stage": len(siblings) > 1,
                         "stage_breakdown": siblings,
+                        **_part_payment_fields(group_prs, group_partial, pending_amount),
                     })
                     continue
 
                 # Single-stage RAB — original per-PR row.
-                released_total = sum(p.get("approved_amount", 0) for p in stage.get("payment_requests", []) if p.get("status") == "approved")
-                pending_total = sum(p.get("amount", 0) for p in stage.get("payment_requests", []) if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+                released_total, pending_total = stage_payment_rollups(stage)
                 stage_total = stage.get("amount", 0)
                 out.append({
                     "request_id": pr.get("request_id"),
@@ -12251,7 +12254,12 @@ async def accountant_labour_payments(status: str = "pending", user: User = Depen
                     "suspense_balance": suspense_map.get(wo.get("contractor_id"), 0.0),
                     "is_multi_stage": False,
                     "stage_breakdown": [],
+                    **_part_payment_fields(
+                        [pr], rab_partial_paid(pr),
+                        rab_outstanding_amount(pr) if pr.get("status") == "planning_approved" else 0.0),
                 })
+    if status == "partial":
+        out = [r for r in out if r.get("is_partially_paid")]
     out.sort(key=lambda r: r.get("planning_approved_at") or r.get("requested_at") or "", reverse=True)
     # Aug 18 2026 — "Accounts Received" date on every Approvals card. Same
     # field name and resolution rules as the other two Approvals tabs; for a
@@ -12278,6 +12286,130 @@ def rab_payable_amount(pr: Dict[str, Any]) -> float:
     return float(pr.get("amount") or 0)
 
 
+# ── Part payments (Nov 30 2026) ───────────────────────────────────────────
+# The Accountant may release a labour RAB in parts. A part-paid RAB stays
+# `planning_approved` (so every "awaiting the Accountant" count still holds
+# it) and carries:
+#   • partial_paid_amount — money paid toward it since it was last opened,
+#     cash/bank/cheque legs plus suspense applied
+#   • partial_payments    — one entry per instalment (audit + the dialog's
+#     "Paid so far" list)
+# The instalment that clears the balance releases it as before (status
+# "approved", approved_amount = the bill) and resets partial_paid_amount to 0,
+# so a later bounce reopens it through the usual reopened_amount route.
+# Cashbook rows of a bill paid in parts carry `installment_allocations`
+# ({request_id, amount} per sibling); a send-back or bounce of one of them
+# takes back only that row's share (routes.financial.apply_installment_reversal).
+_RAB_OPEN_STATUSES = ("requested", "pm_approved", "qc_approved", "planning_approved")
+
+
+def _num(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def rab_partial_paid(pr: Dict[str, Any]) -> float:
+    """What has been part-paid on a RAB still in the Accountant's queue."""
+    if pr.get("status") != "planning_approved":
+        return 0.0
+    return max(0.0, _num(pr.get("partial_paid_amount")))
+
+
+def rab_outstanding_amount(pr: Dict[str, Any]) -> float:
+    """What the Accountant still has to release on a RAB."""
+    return round(max(0.0, rab_payable_amount(pr) - rab_partial_paid(pr)), 2)
+
+
+def stage_payment_rollups(stage: Dict[str, Any]):
+    """(amount_released, amount_pending) of a work-order stage.
+
+    Part-paid money counts as released and leaves pending, so released +
+    pending (and every stage balance built from them) is unchanged.
+    """
+    released = pending = 0.0
+    for p in stage.get("payment_requests") or []:
+        st = p.get("status")
+        if st == "approved":
+            released += _num(p.get("approved_amount"))
+        elif st in _RAB_OPEN_STATUSES:
+            part = rab_partial_paid(p)
+            released += part
+            pending += max(0.0, _num(p.get("amount")) - part)
+    return released, pending
+
+
+def allocate_installment(outstandings: List[float], amount: float) -> List[float]:
+    """Split one instalment across a bill's open siblings in proportion to
+    what each still owes. Rounded to paise; the last share takes the
+    remainder so the parts add up to `amount` exactly."""
+    total = sum(max(0.0, o) for o in outstandings)
+    if not outstandings:
+        return []
+    if total <= 0.005:
+        return [round(amount, 2)] + [0.0] * (len(outstandings) - 1)
+    shares, given = [], 0.0
+    for i, o in enumerate(outstandings):
+        if i == len(outstandings) - 1:
+            share = round(amount - given, 2)
+        else:
+            share = round(amount * max(0.0, o) / total, 2)
+            given += share
+        shares.append(share)
+    return shares
+
+
+def split_row_allocations(row_amount: float, installment_amount: float,
+                          allocations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One cashbook row's share of an instalment's sibling allocations, so
+    taking that row back reverses exactly its part on each sibling."""
+    if installment_amount <= 0.005 or not allocations:
+        return []
+    ratio = row_amount / installment_amount
+    out, given = [], 0.0
+    for i, a in enumerate(allocations):
+        if i == len(allocations) - 1:
+            amt = round(row_amount - given, 2)
+        else:
+            amt = round(float(a["amount"]) * ratio, 2)
+            given += amt
+        out.append({"request_id": a["request_id"], "amount": amt})
+    return out
+
+
+def merge_installments(prs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One line per instalment across a bill's siblings (each sibling holds
+    its own share), oldest first, for the dialog and the queue."""
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for pr in prs:
+        for ins in pr.get("partial_payments") or []:
+            iid = ins.get("installment_id")
+            if not iid:
+                continue
+            row = by_id.get(iid)
+            if row is None:
+                row = by_id[iid] = {k: v for k, v in ins.items() if k not in ("amount", "allocated_amount", "reversed_amount")}
+                row["amount"] = 0.0
+                row["reversed_amount"] = 0.0
+            row["amount"] = round(row["amount"] + _num(ins.get("allocated_amount")), 2)
+            row["reversed_amount"] = round(row["reversed_amount"] + _num(ins.get("reversed_amount")), 2)
+    return sorted(by_id.values(), key=lambda r: (r.get("installment_no") or 0, r.get("paid_at") or ""))
+
+
+def _part_payment_fields(prs: List[Dict[str, Any]], partial_paid: float, outstanding: float) -> Dict[str, Any]:
+    """Part-payment fields on an Accountant queue row."""
+    is_partial = partial_paid > 0.5
+    installments = merge_installments(prs) if is_partial else []
+    return {
+        "partial_paid": round(partial_paid, 2),
+        "outstanding": round(outstanding, 2),
+        "is_partially_paid": is_partial,
+        "partial_payments": installments,
+        "last_partial_paid_at": max((i.get("paid_at") or "" for i in installments), default="") or None,
+    }
+
+
 @router.get("/accountant/labour-rab/{request_id}/pay-context")
 async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str, stage_id: str, user: User = Depends(get_current_user)):
     """Returns full bill detail + suspense + active/inactive HDFC cheques for a labour RAB.
@@ -12301,7 +12433,8 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
     if not target_pr or not target_stage:
         raise HTTPException(status_code=404, detail="RAB not found")
 
-    bill_amount = rab_payable_amount(target_pr)
+    # Nov 30 2026 — what is still to pay: the bill less any part payments.
+    bill_amount = rab_outstanding_amount(target_pr)
     contractor_id = wo.get("contractor_id")
     contractor_name = wo.get("contractor_name", "")
     project = await db.projects.find_one({"project_id": wo.get("project_id")}, {"_id": 0, "name": 1, "team": 1}) or {}
@@ -12312,29 +12445,38 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
     # per-stage breakdown for the UI to show.
     rab_group_id = target_pr.get("rab_group_id")
     siblings = []  # each: {request_id, stage_id, stage_name, amount, status}
+    sibling_prs = []
     if rab_group_id:
         for st in wo.get("stages", []):
             for pr in (st.get("payment_requests") or []):
                 if pr.get("rab_group_id") == rab_group_id and pr.get("status") == "planning_approved":
+                    sibling_prs.append(pr)
                     siblings.append({
                         "request_id": pr.get("request_id"),
                         "stage_id": st.get("stage_id"),
                         "stage_name": st.get("name"),
-                        "amount": rab_payable_amount(pr),
+                        "amount": rab_outstanding_amount(pr),
+                        "bill_amount": rab_payable_amount(pr),
+                        "partial_paid": rab_partial_paid(pr),
                         "status": pr.get("status"),
                     })
     if not siblings:
         # Single-stage RAB — treat the target itself as the only sibling so
         # downstream consumers see a uniform shape.
+        sibling_prs = [target_pr]
         siblings = [{
             "request_id": request_id,
             "stage_id": stage_id,
             "stage_name": target_stage.get("name"),
             "amount": bill_amount,
+            "bill_amount": rab_payable_amount(target_pr),
+            "partial_paid": rab_partial_paid(target_pr),
             "status": target_pr.get("status"),
         }]
     is_multi_stage_bill = len(siblings) > 1
     total_bill_amount = sum(s["amount"] for s in siblings) if is_multi_stage_bill else bill_amount
+    bill_partial_paid = round(sum(s["partial_paid"] for s in siblings), 2)
+    bill_full_amount = round(sum(s["bill_amount"] for s in siblings), 2)
 
     # Contractor suspense balance
     suspense_balance = await _get_contractor_suspense_balance(contractor_id) if contractor_id else 0.0
@@ -12364,6 +12506,7 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
                 "stage_name": st.get("name"),
                 "amount": pr.get("amount", 0),
                 "approved_amount": pr.get("approved_amount", 0),
+                "partial_paid": rab_partial_paid(pr),
                 "status": pr.get("status"),
                 "requested_at": pr.get("requested_at"),
                 "released_at": (pr.get("payment_record") or {}).get("released_at"),
@@ -12371,9 +12514,10 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
             })
     prior_rabs.sort(key=lambda r: r.get("requested_at") or "")
 
-    # Stage totals
-    released = sum(float(p.get("approved_amount", 0) or 0) for p in (target_stage.get("payment_requests") or []) if p.get("status") == "approved")
-    pending_other = sum(float(p.get("amount", 0) or 0) for p in (target_stage.get("payment_requests") or []) if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"] and p.get("request_id") != request_id)
+    # Stage totals (part payments count as released — see stage_payment_rollups)
+    released = stage_payment_rollups(target_stage)[0]
+    pending_other = stage_payment_rollups({"payment_requests": [
+        p for p in (target_stage.get("payment_requests") or []) if p.get("request_id") != request_id]})[1]
     stage_total = float(target_stage.get("amount", 0) or 0)
     stage_balance = max(0.0, stage_total - released - pending_other - bill_amount)
 
@@ -12408,6 +12552,15 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
             "siblings": siblings,
             "amount": total_bill_amount,  # aggregated when multi-stage so dialog shows the right payable
             "primary_amount": bill_amount,
+            # Nov 30 2026 — part payments. `amount` above is the balance
+            # still to pay; these say what the whole bill was and what has
+            # gone out so far.
+            "bill_total": bill_full_amount,
+            "partial_paid": bill_partial_paid,
+            "outstanding": total_bill_amount,
+            "is_partially_paid": bill_partial_paid > 0.5,
+            "partial_payments": merge_installments(sibling_prs) if bill_partial_paid > 0.5 else [],
+            "installments": (target_pr.get("payment_record") or {}).get("installments") or [],
             "status": target_pr.get("status"),
             "notes": target_pr.get("notes"),
             "dlr_summary": target_pr.get("dlr_summary"),
@@ -12594,10 +12747,41 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
         siblings_refs = [(target_stage, target_pr)]
     is_multi_stage_bill = len(siblings_refs) > 1
 
-    approved_amount = sum(rab_payable_amount(pr) for _, pr in siblings_refs)
+    # Nov 30 2026 — part payments. `release_amount` (optional) is what goes
+    # out in THIS release, suspense applied included; it may be less than
+    # the balance, and the bill then stays in the queue (Partial Payment)
+    # for the rest. Without it the whole balance is released, as before.
+    # Everything below works on `approved_amount` = this release.
+    bill_payable = round(sum(rab_payable_amount(pr) for _, pr in siblings_refs), 2)
+    already_part_paid = round(sum(rab_partial_paid(pr) for _, pr in siblings_refs), 2)
+    outstanding = round(max(0.0, bill_payable - already_part_paid), 2)
+    if outstanding <= 0.005 and already_part_paid > 0.5:
+        raise HTTPException(status_code=400, detail="Nothing left to pay on this bill")
+    release_amount_raw = data.get("release_amount")
+    if release_amount_raw in (None, ""):
+        release_amount = outstanding
+    else:
+        try:
+            release_amount = round(float(release_amount_raw), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid release amount")
+        if release_amount <= 0:
+            raise HTTPException(status_code=400, detail="Amount to release must be more than ₹0")
+        if release_amount > outstanding + 0.5:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Amount to release (₹{release_amount:,.0f}) is more than the balance on this bill (₹{outstanding:,.0f})")
+        if outstanding - release_amount < 0.5:
+            release_amount = outstanding
+    is_final_release = outstanding - release_amount < 0.5
+    # Paid in more than one go: this is a part, or the last of several.
+    is_installment = (not is_final_release) or already_part_paid > 0.5
+    approved_amount = release_amount
 
     # Handle suspense usage
     contractor_id = wo.get("contractor_id")
+    if use_suspense > approved_amount + 0.01:
+        raise HTTPException(status_code=400, detail=f"Suspense applied (₹{use_suspense:,.0f}) is more than the amount being released (₹{approved_amount:,.0f})")
     if use_suspense > 0:
         current_suspense = await _get_contractor_suspense_balance(contractor_id)
         if use_suspense > current_suspense + 0.01:
@@ -12752,23 +12936,87 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
         "payment_entries": payment_entries_list,  # Always present for downstream consumers
     }
 
-    # Mark each sibling request as approved + update its stage's released/pending rollups.
+    # The first cashbook row's id; every row of this release carries it as
+    # release_group_id, and an instalment records it.
+    expense_id = f"exp_{uuid.uuid4().hex[:12]}"
+
+    # Nov 30 2026 — a bill paid in parts: share this release across the
+    # open siblings by what each still owes, and record it as an instalment.
+    installment_id = None
+    installment_no = None
+    installment_allocations: List[Dict[str, Any]] = []
+    if is_installment:
+        installment_id = f"inst_{uuid.uuid4().hex[:10]}"
+        installment_no = 1 + max((len(pr.get("partial_payments") or []) for _, pr in siblings_refs), default=0)
+        shares = allocate_installment([rab_outstanding_amount(pr) for _, pr in siblings_refs], approved_amount)
+        installment_allocations = [{"request_id": pr.get("request_id"), "amount": s}
+                                   for (_, pr), s in zip(siblings_refs, shares)]
+        installment_base = {
+            "installment_id": installment_id,
+            "installment_no": installment_no,
+            "release_amount": approved_amount,  # the whole instalment, across the bill
+            "use_suspense_amount": use_suspense,
+            "suspense_credited": cheque_excess,
+            "payment_entries": payment_entries_list,
+            "cheque_no": cheque_no or None,
+            "payment_date": payment_date,
+            "notes": notes,
+            "paid_by": user.user_id,
+            "paid_by_name": user.name,
+            "paid_at": now,
+            "release_group_id": expense_id,
+            "is_final": is_final_release,
+        }
+        for (_, pr), alloc in zip(siblings_refs, installment_allocations):
+            pr["partial_payments"] = list(pr.get("partial_payments") or []) + [
+                {**installment_base, "allocated_amount": alloc["amount"]}]
+
+    # Mark each sibling request + update its stage's released/pending rollups.
     affected_stage_ids = set()
     affected_stage_names = []
-    for stg, pr in siblings_refs:
-        pr["status"] = "approved"
-        pr["approved_amount"] = float(pr.get("amount", 0))
-        pr["accountant_approved_by"] = user.user_id
-        pr["accountant_approved_at"] = now
-        pr["accountant_notes"] = notes
-        pr["payment_record"] = payment_record  # all siblings reference the same logical payment
+    if is_final_release and is_installment:
+        # The last part: the bill's record covers every instalment.
+        all_parts = merge_installments([pr for _, pr in siblings_refs])
+        # Legs of a part since taken back in full (sent back, bounced) are
+        # not what paid the bill; the part itself stays listed, struck out.
+        live_parts = [p for p in all_parts
+                      if _num(p.get("reversed_amount")) < _num(p.get("amount")) - 0.5]
+        payment_record.update({
+            "approved_amount": bill_payable,
+            "paid_in_parts": True,
+            "installments": all_parts,
+            "payment_entries": [e for p in live_parts for e in (p.get("payment_entries") or [])],
+            "use_suspense_amount": round(sum(_num(p.get("use_suspense_amount")) for p in live_parts), 2),
+            "suspense_credited": round(sum(_num(p.get("suspense_credited")) for p in live_parts), 2),
+            "first_paid_at": all_parts[0].get("paid_at") if all_parts else now,
+        })
+    for (stg, pr), alloc in zip(siblings_refs, installment_allocations or [None] * len(siblings_refs)):
+        if is_final_release:
+            pr["status"] = "approved"
+            pr["approved_amount"] = float(pr.get("amount", 0))
+            pr["accountant_approved_by"] = user.user_id
+            pr["accountant_approved_at"] = now
+            pr["accountant_notes"] = notes
+            pr["payment_record"] = payment_record  # all siblings reference the same logical payment
+            if is_installment:
+                # Cleared: the parts move to paid_installments (this
+                # sibling's shares; payment_record.installments has the
+                # bill's). A bounce / send-back of one part reopens it from
+                # there — routes.financial.apply_installment_reversal.
+                pr["paid_installments"] = pr.get("partial_payments") or []
+                pr["partial_paid_amount"] = 0.0
+                pr["partial_payments"] = []
+        else:
+            pr["partial_paid_amount"] = round(rab_partial_paid(pr) + alloc["amount"], 2)
+            pr["last_partial_paid_at"] = now
+            pr["last_partial_paid_by"] = user.user_id
+            pr["last_partial_paid_by_name"] = user.name
         affected_stage_ids.add(stg.get("stage_id"))
         if stg.get("name"):
             affected_stage_names.append(stg.get("name"))
     for stg in wo.get("stages", []):
         if stg.get("stage_id") in affected_stage_ids:
-            stg["amount_released"] = sum(p.get("approved_amount", 0) for p in stg.get("payment_requests", []) if p.get("status") == "approved")
-            stg["amount_pending"] = sum(p.get("amount", 0) for p in stg.get("payment_requests", []) if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+            stg["amount_released"], stg["amount_pending"] = stage_payment_rollups(stg)
 
     # Update WO totals
     wo["paid_amount"] = float(wo.get("paid_amount", 0)) + approved_amount
@@ -12817,7 +13065,27 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
     # Record expense in cashbook so it shows up in Accountant Expense ledger / project P&L.
     # Cash outflow = approved_amount - use_suspense (suspense usage is a non-cash settlement)
     cash_paid = max(0.0, approved_amount - use_suspense)
-    expense_id = f"exp_{uuid.uuid4().hex[:12]}"
+    # (expense_id is generated above, before the instalment is recorded.)
+    # Nov 30 2026 — rows of a bill paid in parts say which part they are, and
+    # carry their share of each sibling so taking one row back (send-back,
+    # bounce) reverses just that much — routes.financial.apply_installment_reversal.
+    part_label = ""
+    if is_installment:
+        part_label = f" · Part {installment_no}" + (" (final)" if is_final_release else "")
+
+    def _installment_row_fields(row_amount: float) -> Dict[str, Any]:
+        if not is_installment:
+            return {}
+        return {
+            "is_partial_payment": True,
+            "installment_id": installment_id,
+            "installment_no": installment_no,
+            "installment_is_final": is_final_release,
+            "installment_amount": approved_amount,
+            "bill_total": bill_payable,
+            "bill_balance_after": round(max(0.0, outstanding - approved_amount), 2),
+            "installment_allocations": split_row_allocations(row_amount, approved_amount, installment_allocations),
+        }
     # Feb 19 2026 — When the Accountant uses the multi-mode dialog, the top-level
     # `payment_method` is empty (defaults to "bank" → current_account above) but
     # the actual method(s) live in `payment_entries`. Override here so the cashbook
@@ -12884,8 +13152,10 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
                 "expense_type": "labour",
                 "description": (
                     (f"{wo.get('contractor_name', '')} - " + (" + ".join(affected_stage_names) if is_multi_stage_bill else target_stage.get('name', '')))
+                    + part_label
                     + (" · Suspense applied" if info["is_suspense"] else "")
                 ),
+                **_installment_row_fields(row_amount),
                 "amount": row_amount,
                 "cash_paid": 0.0 if info["is_suspense"] else row_amount,
                 "approved_amount": approved_amount,
@@ -12951,7 +13221,8 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
             f"{wo.get('contractor_name', '')} - {' + '.join(affected_stage_names)}"
             if is_multi_stage_bill else
             f"{wo.get('contractor_name', '')} - {target_stage.get('name', '')}"
-        ),
+        ) + part_label,
+        **_installment_row_fields(approved_amount),
         # Feb 20 2026 — `amount` now records the full APPROVED labour
         # expense (₹X), not just the cash-paid portion. Suspense was already
         # captured as a credit when the cheque excess landed in the ledger,
@@ -13060,16 +13331,18 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
 
     # Auto-create a labour Payment Schedule entry for tracking on the project's
     # Payment Schedule view. Idempotent: keyed off (project_id, request_id).
+    # Nov 30 2026 — a bill paid in parts gets it once, when the last part
+    # clears it, for the whole bill ("paid" would be wrong before that).
     try:
         existing_ps = await db.payment_stages.find_one({"project_id": wo.get("project_id"), "rab_request_id": request_id}, {"_id": 0})
-        if not existing_ps:
+        if not existing_ps and is_final_release:
             ps_id = f"ps_rab_{uuid.uuid4().hex[:10]}"
             await db.payment_stages.insert_one({
                 "stage_id": ps_id,
                 "project_id": wo.get("project_id"),
                 "project_name": (project_doc or {}).get("name", ""),
                 "stage_name": f"{target_pr.get('rab_number','RAB')} · {wo.get('contractor_name','')} · {target_stage.get('name','')}",
-                "amount": approved_amount,
+                "amount": bill_payable if is_installment else approved_amount,
                 "due_date": payment_date,
                 "status": "paid",
                 "workflow_status": "paid",
@@ -13099,20 +13372,30 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
         proj_team_doc = await db.projects.find_one({"project_id": wo.get("project_id")}, {"_id": 0, "team": 1})
         team_obj = (proj_team_doc or {}).get("team") or {}
         se_id = team_obj.get("site_engineer") or team_obj.get("sr_site_engineer")
+        balance_after = round(max(0.0, outstanding - approved_amount), 2)
         if se_id:
-            await create_notification(se_id, f"{target_pr.get('rab_number','RAB')} — Payment Released",
-                f"₹{approved_amount:,.0f} released for {wo.get('contractor_name','')} - {target_stage.get('name','')}",
-                link="/site-engineer")
+            if is_final_release:
+                await create_notification(se_id, f"{target_pr.get('rab_number','RAB')} — Payment Released",
+                    f"₹{approved_amount:,.0f} released for {wo.get('contractor_name','')} - {target_stage.get('name','')}",
+                    link="/site-engineer")
+            else:
+                await create_notification(se_id, f"{target_pr.get('rab_number','RAB')} — Part Payment Released",
+                    f"₹{approved_amount:,.0f} part payment released for {wo.get('contractor_name','')} - {target_stage.get('name','')} · ₹{balance_after:,.0f} balance",
+                    link="/site-engineer")
     except Exception:
         pass
 
     return {
-        "message": "Payment released",
+        "message": "Payment released" if is_final_release else "Part payment released",
         "approved_amount": approved_amount,
         "expense_id": expense_id,
         "cash_paid": cash_paid,
         "cheque_excess_to_suspense": cheque_excess,
         "suspense_used": use_suspense,
+        "is_partial": not is_final_release,
+        "installment_no": installment_no,
+        "bill_total": bill_payable,
+        "balance_after": round(max(0.0, outstanding - approved_amount), 2),
     }
 
 
@@ -13221,7 +13504,8 @@ async def labour_contractor_payment_summary(
                 if pr.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"]:
                     if not _in_range(pr.get("requested_at") or pr.get("created_at")):
                         continue
-                    bucket["pending_amount"] += float(pr.get("amount", 0))
+                    # Part payments are already in paid (recorded_expenses).
+                    bucket["pending_amount"] += max(0.0, float(pr.get("amount", 0)) - rab_partial_paid(pr))
                     pending_in_range = True
         if (wo_in_range or pending_in_range) and proj_name and proj_name not in bucket["projects"]:
             bucket["projects"].append(proj_name)
@@ -13805,7 +14089,7 @@ async def wo_approve_stage(project_id: str, work_order_id: str, stage_id: str, d
                         target_pr["accountant_notes"] = data.get("notes", "")
                         wo["paid_amount"] = wo.get("paid_amount", 0) + approved_amount
                         # Update stage released amount
-                        stage["amount_released"] = sum(pr.get("approved_amount", 0) for pr in stage["payment_requests"] if pr.get("status") == "approved")
+                        stage["amount_released"] = stage_payment_rollups(stage)[0]
                     elif user.role == UserRole.SUPER_ADMIN:
                         approved_amount = data.get("approved_amount", target_pr.get("amount", 0))
                         target_pr["status"] = "approved"
@@ -13813,12 +14097,12 @@ async def wo_approve_stage(project_id: str, work_order_id: str, stage_id: str, d
                         target_pr["accountant_approved_by"] = user.user_id
                         target_pr["accountant_approved_at"] = now
                         wo["paid_amount"] = wo.get("paid_amount", 0) + approved_amount
-                        stage["amount_released"] = sum(pr.get("approved_amount", 0) for pr in stage["payment_requests"] if pr.get("status") == "approved")
+                        stage["amount_released"] = stage_payment_rollups(stage)[0]
                     else:
                         raise HTTPException(status_code=400, detail=f"Cannot {action} request in '{current}' status with role '{user.role}'")
                 
                 # Recalc pending
-                stage["amount_pending"] = sum(pr.get("amount", 0) for pr in stage["payment_requests"] if pr.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+                stage["amount_pending"] = stage_payment_rollups(stage)[1]
                 break
             else:
                 # Legacy: single stage status (backward compatible)

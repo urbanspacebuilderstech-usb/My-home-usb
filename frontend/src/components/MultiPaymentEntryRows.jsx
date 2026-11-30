@@ -51,6 +51,9 @@ export default function MultiPaymentEntryRows({
   availableCheques = [],
   inactiveCheques = [],
   onChequeOpenRequested,
+  // Nov 30 2026 — Labour RAB release: a total below the target is a part
+  // payment, so the header says what stays as balance instead of "remaining".
+  allowPartial = false,
 }) {
   const sum = useMemo(
     () => entries.reduce((s, e) => s + (Number(e.amount) || 0), 0),
@@ -58,6 +61,7 @@ export default function MultiPaymentEntryRows({
   );
   const remaining = Number(targetTotal || 0) - sum;
   const matches = Math.abs(remaining) < 0.5;
+  const isPart = allowPartial && !matches && remaining > 0 && sum > 0;
 
   const update = (idx, patch) => {
     setEntries((rows) => rows.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
@@ -110,7 +114,7 @@ export default function MultiPaymentEntryRows({
       <div className="flex items-center justify-between">
         <Label className="text-xs font-semibold">Payment Method(s)</Label>
         <span className={`text-[11px] font-medium ${matches ? 'text-emerald-700' : 'text-amber-700'}`} data-testid="multi-pay-total-state">
-          Total {fmt(sum)} / {fmt(targetTotal)} {matches ? '✓' : `(${remaining > 0 ? '+' : ''}${fmt(remaining)} remaining)`}
+          Total {fmt(sum)} / {fmt(targetTotal)} {matches ? '✓' : isPart ? `· part payment, ${fmt(remaining)} stays as balance` : `(${remaining > 0 ? '+' : ''}${fmt(remaining)} remaining)`}
         </span>
       </div>
 

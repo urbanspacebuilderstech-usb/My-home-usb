@@ -84,9 +84,14 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item]);
 
-  const approvedAmount = ctx?.request?.amount || 0;
+  // Nov 30 2026 — part payments. `request.amount` is the balance still to
+  // pay; `bill_total` the whole bill and `partial_paid` what has gone out.
+  const approvedAmount = ctx?.request?.amount || 0;   // balance due now
+  const billTotal = ctx?.request?.bill_total ?? approvedAmount;
+  const partialPaid = ctx?.request?.partial_paid || 0;
+  const partParts = ctx?.request?.partial_payments || [];
   const suspenseBalance = ctx?.suspense?.vendor_balance || 0;
-  const usedSuspense = Math.max(0, Math.min(parseFloat(useSuspense || 0) || 0, suspenseBalance));
+  const usedSuspense = Math.max(0, Math.min(parseFloat(useSuspense || 0) || 0, suspenseBalance, approvedAmount));
   const payable = Math.max(0, approvedAmount - usedSuspense);
 
   const entriesSum = useMemo(
@@ -94,6 +99,11 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
     [entries]
   );
   const entriesMatch = Math.abs(entriesSum - payable) < 0.5;
+  // Less than the balance → a part payment; the rest stays under Partial Payment.
+  const releaseNow = Math.round((usedSuspense + entriesSum) * 100) / 100;
+  const isPartPayment = !entriesMatch && entries.length > 0 && entriesSum > 0 && entriesSum < payable - 0.5;
+  const balanceAfter = Math.max(0, approvedAmount - releaseNow);
+  const canRelease = entriesMatch || isPartPayment;
   const chequeExcess = useMemo(() => {
     // Sum of cheque amounts assigned to cheque rows minus the amount declared on those rows.
     // (Right now amount auto-syncs with selected cheques, so excess is 0 in normal use —
@@ -115,8 +125,8 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
     // covered by suspense (payable = 0). Otherwise still require at least
     // one method row.
     if (entries.length === 0 && payable > 0) { toast.error('Add at least one payment method'); return; }
-    if (!entriesMatch) {
-      toast.error(`Sum of entries (${fmt(entriesSum)}) must equal payable (${fmt(payable)})`); return;
+    if (!canRelease) {
+      toast.error(`Sum of entries (${fmt(entriesSum)}) is more than the balance to pay (${fmt(payable)})`); return;
     }
     for (const e of entries) {
       if ((e.method === 'current_account' || e.method === 'savings_account') && !(e.bank_ref || '').trim()) {
@@ -147,12 +157,18 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
           cheque_ids: e.cheque_ids || [],
         })),
         use_suspense_amount: usedSuspense,
+        // Only on a part payment; without it the backend releases the whole balance.
+        ...(isPartPayment ? { release_amount: releaseNow } : {}),
         payment_date: paymentDate,
         notes,
       });
       const stagesCount = (ctx?.request?.siblings || []).length;
       toast.success(
-        ctx?.request?.is_multi_stage_bill
+        isPartPayment
+          ? `Part payment of ${fmt(releaseNow)} released · ${fmt(balanceAfter)} balance moved to Partial Payment`
+          : partialPaid > 0.5
+          ? `Balance of ${fmt(approvedAmount)} released · bill fully paid (${fmt(billTotal)})`
+          : ctx?.request?.is_multi_stage_bill
           ? `${stagesCount}-stage bill released as ONE payment of ${fmt(approvedAmount)}`
           : `Payment released across ${entries.length} method(s)${chequeExcess > 0 ? ` · ${fmt(chequeExcess)} → Suspense` : ''}`
       );
@@ -200,7 +216,7 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <div className="bg-white border rounded p-2">
                   <p className="text-[10px] text-gray-500 uppercase">Approved Amount</p>
-                  <p className="text-base font-bold text-amber-700">{fmt(approvedAmount)}</p>
+                  <p className="text-base font-bold text-amber-700">{fmt(billTotal)}</p>
                 </div>
                 <div className="bg-white border rounded p-2">
                   <p className="text-[10px] text-gray-500 uppercase">Stage Total</p>
@@ -230,10 +246,21 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
                 {ctx.request.qc_approved_by_name && <Badge variant="outline" className="bg-cyan-50 text-cyan-700 border-cyan-200">✓ QC: {ctx.request.qc_approved_by_name}</Badge>}
                 {ctx.request.planning_approved_by_name && <Badge variant="outline" className="bg-indigo-50 text-indigo-700 border-indigo-200">✓ Planning: {ctx.request.planning_approved_by_name}</Badge>}
               </div>
+              {/* Nov 30 2026 — part-paid bill: what has gone out, part by part,
+                  and the balance this release works against. */}
+              {partialPaid > 0.5 && ctx.request?.status !== 'approved' && (
+                <div className="bg-yellow-50 border border-yellow-300 rounded p-2 mt-1 space-y-1" data-testid="rab-rel-part-paid">
+                  <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                    <span className="font-semibold text-yellow-800">Partially Paid: {fmt(partialPaid)} of {fmt(billTotal)}</span>
+                    <span className="font-bold text-amber-800" data-testid="rab-rel-balance-due">Balance due {fmt(approvedAmount)}</span>
+                  </div>
+                  <PartList parts={partParts} />
+                </div>
+              )}
               {ctx.request.is_multi_stage_bill && (
                 <div className="bg-fuchsia-50 border border-fuchsia-200 rounded p-2 mt-1" data-testid="rab-rel-multi-stage-breakdown">
                   <p className="text-[10px] font-semibold text-fuchsia-700 uppercase mb-1">
-                    {ctx.request.siblings.length}-Stage Bill · One Payment of {fmt(approvedAmount)}
+                    {ctx.request.siblings.length}-Stage Bill · {partialPaid > 0.5 ? `Balance ${fmt(approvedAmount)}` : `One Payment of ${fmt(approvedAmount)}`}
                   </p>
                   <div className="space-y-0.5">
                     {ctx.request.siblings.map((s, i) => (
@@ -259,7 +286,7 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
                       <div key={p.request_id} className="text-[11px] flex justify-between border-b last:border-0 py-0.5">
                         <span><span className="font-mono">{p.rab_number}</span> · {p.stage_name}</span>
                         <span><span className="font-semibold">{fmt(p.approved_amount || p.amount)}</span>
-                          <Badge variant="outline" className={`ml-1 text-[9px] ${p.status === 'approved' ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>{p.status === 'approved' ? 'paid' : p.status}</Badge>
+                          <Badge variant="outline" className={`ml-1 text-[9px] ${p.status === 'approved' ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>{p.status === 'approved' ? 'paid' : (p.partial_paid > 0.5 ? `part-paid ${fmt(p.partial_paid)}` : p.status)}</Badge>
                         </span>
                       </div>
                     ))}
@@ -328,19 +355,34 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
                     ));
                   })()}
                 </div>
+                {(ctx.request.installments || []).length > 1 && (
+                  <div data-testid="rab-rel-paid-parts">
+                    <p className="text-[10px] font-semibold text-gray-600 uppercase mb-1">Paid in {ctx.request.installments.length} parts</p>
+                    <PartList parts={ctx.request.installments} />
+                  </div>
+                )}
                 {ctx.request.payment_record.notes && (
                   <p className="text-[11px] text-gray-600 italic">Notes: {ctx.request.payment_record.notes}</p>
                 )}
               </div>
             ) : (
-              <MultiPaymentEntryRows
-                entries={entries}
-                setEntries={setEntries}
-                targetTotal={payable}
-                availableCheques={ctx.active_cheques || []}
-                inactiveCheques={ctx.inactive_cheques || []}
-                onChequeOpenRequested={reload}
-              />
+              <>
+                <MultiPaymentEntryRows
+                  entries={entries}
+                  setEntries={setEntries}
+                  targetTotal={payable}
+                  availableCheques={ctx.active_cheques || []}
+                  inactiveCheques={ctx.inactive_cheques || []}
+                  onChequeOpenRequested={reload}
+                  allowPartial
+                />
+                {isPartPayment && (
+                  <div className="bg-yellow-50 border border-yellow-300 rounded p-2 text-xs text-yellow-900" data-testid="rab-rel-part-notice">
+                    <span className="font-semibold">Part payment:</span> {fmt(releaseNow)} now
+                    {usedSuspense > 0.5 && <> (incl. {fmt(usedSuspense)} suspense)</>} · <span className="font-semibold">{fmt(balanceAfter)}</span> stays as balance under Partial Payment.
+                  </div>
+                )}
+              </>
             )}
 
             {ctx.request?.status !== 'approved' && (
@@ -393,14 +435,47 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
               >
                 Reject
               </Button>
-              <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={submit} disabled={submitting || loading || !ctx || !entriesMatch || (entries.length === 0 && payable > 0)} data-testid="rab-rel-submit">
+              <Button className={isPartPayment ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-emerald-600 hover:bg-emerald-700'} onClick={submit} disabled={submitting || loading || !ctx || !canRelease || (entries.length === 0 && payable > 0)} data-testid="rab-rel-submit">
                 <CheckCircle className="h-3.5 w-3.5 mr-1" />
-                {submitting ? 'Releasing…' : 'Process Release'}
+                {submitting ? 'Releasing…' : isPartPayment ? `Release Part Payment (${fmt(releaseNow)})` : 'Process Release'}
               </Button>
             </>
           )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+const METHOD_LABEL = {
+  savings_account: 'HDFC SAVINGS', current_account: 'HDFC CURRENT', direct_transfer: 'CASH D/T',
+  cash: 'Cash', cheque: 'Cheque', escrow: 'Escrow',
+};
+
+// One line per part payment: Part n · date · methods · amount · by.
+// A part sent back or bounced shows struck through with what came back.
+function PartList({ parts = [] }) {
+  if (!parts.length) return null;
+  return (
+    <div className="space-y-0.5">
+      {parts.map((p, i) => {
+        const reversed = Number(p.reversed_amount) || 0;
+        const fullyBack = reversed > 0.5 && reversed >= (Number(p.amount) || 0) - 0.5;
+        const methods = [
+          ...((p.payment_entries || []).map((e) => METHOD_LABEL[e.method] || e.method)),
+          ...((Number(p.use_suspense_amount) || 0) > 0.5 ? ['Suspense'] : []),
+        ];
+        return (
+          <div key={p.installment_id || i} className="flex items-center gap-2 text-[11px] bg-white/70 border border-yellow-200 rounded px-1.5 py-0.5" data-testid={`rab-rel-part-${i}`}>
+            <span className="text-[9px] font-bold text-yellow-800 bg-yellow-100 rounded px-1 shrink-0">Part {p.installment_no || i + 1}</span>
+            <span className="text-gray-600 shrink-0">{fmtDate(p.payment_date || p.paid_at)}</span>
+            <span className="flex-1 min-w-0 truncate text-gray-500" title={[...new Set(methods)].join(' + ')}>{[...new Set(methods)].join(' + ') || '—'}</span>
+            <span className={`font-semibold whitespace-nowrap ${fullyBack ? 'line-through text-gray-400' : 'text-emerald-700'}`}>{fmt(p.amount)}</span>
+            {reversed > 0.5 && <span className="text-[9px] text-red-600 whitespace-nowrap">−{fmt(reversed)} taken back</span>}
+            {p.paid_by_name && <span className="text-[9px] text-gray-400 whitespace-nowrap hidden sm:inline">{p.paid_by_name}</span>}
+          </div>
+        );
+      })}
+    </div>
   );
 }

@@ -22,6 +22,12 @@ const nameKey = (name) => (name || '').trim().toLowerCase();
 const billsFirst = (a, b) => (b.badge > 0) - (a.badge > 0) || a.name.localeCompare(b.name);
 
 // `pendingOnly` hides the Released / All tabs (Accounts > Approvals > Labour Work Order).
+// Nov 30 2026 — Partial Payment (right after Pending Release): bills the
+// Accountant has part-paid, waiting for the balance. Both tabs come from the
+// same `status=pending` list (every bill awaiting the Accountant), split by
+// `is_partially_paid`, so both counts show together.
+const isOpenTab = (t) => t === 'pending' || t === 'partial';
+
 export default function AccountantLabourPayments({ pendingOnly = false }) {
   const [tab, setTab] = useState('pending');
   const [vendorFilter, setVendorFilter] = useState('all');
@@ -30,11 +36,12 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
   const [contractors, setContractors] = useState([]);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(null);
+  const apiStatus = isOpenTab(tab) ? 'pending' : tab;
 
   const fetchItems = async () => {
     setLoading(true);
     try {
-      const res = await axios.get(`${API}/accountant/labour-payments?status=${tab}`);
+      const res = await axios.get(`${API}/accountant/labour-payments?status=${apiStatus}`);
       const raw = res.data?.requests || [];
       // Group multi-stage RAB siblings (same `rab_group_id`) into a single
       // row so the Accountant releases ONE bill (matches SE / PM / QC views).
@@ -86,7 +93,7 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
     finally { setLoading(false); }
   };
 
-  useEffect(() => { fetchItems(); /* eslint-disable-next-line */ }, [tab]);
+  useEffect(() => { fetchItems(); /* eslint-disable-next-line */ }, [apiStatus]);
 
   // Nov 24 2026 — the vendor dropdown lists every labour contractor (Planning →
   // Labour Contractors), not just those with a bill in this queue.
@@ -111,13 +118,29 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
       : byName.get(nameKey(it.contractor_name)) || nameKey(it.contractor_name));
   }, [contractors]);
 
+  // The rows of the open tab: Pending Release = nothing paid yet,
+  // Partial Payment = part-paid. Released / All show the list as fetched.
+  const tabItems = useMemo(() => {
+    if (tab === 'pending') return items.filter(it => !it.is_partially_paid);
+    if (tab === 'partial') return items.filter(it => it.is_partially_paid);
+    return items;
+  }, [items, tab]);
+  // Counts on the two open tabs, under the same vendor / project filters.
+  const openCounts = useMemo(() => {
+    if (!isOpenTab(tab)) return null;
+    const shown = items.filter(it => (vendorFilter === 'all' || vendorOf(it) === vendorFilter)
+      && (projectFilter === 'all' || it.project_id === projectFilter));
+    const partial = shown.filter(it => it.is_partially_paid).length;
+    return { pending: shown.length - partial, partial };
+  }, [items, tab, vendorFilter, projectFilter, vendorOf]);
+
   const vendorItems = useMemo(
-    () => (vendorFilter === 'all' ? items : items.filter(it => vendorOf(it) === vendorFilter)),
-    [items, vendorFilter, vendorOf],
+    () => (vendorFilter === 'all' ? tabItems : tabItems.filter(it => vendorOf(it) === vendorFilter)),
+    [tabItems, vendorFilter, vendorOf],
   );
   const projectItems = useMemo(
-    () => (projectFilter === 'all' ? items : items.filter(it => it.project_id === projectFilter)),
-    [items, projectFilter],
+    () => (projectFilter === 'all' ? tabItems : tabItems.filter(it => it.project_id === projectFilter)),
+    [tabItems, projectFilter],
   );
   const visibleItems = useMemo(
     () => (projectFilter === 'all' ? vendorItems : vendorItems.filter(it => it.project_id === projectFilter)),
@@ -138,7 +161,7 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
       const label = extra ? `${name} · ${extra}` : name;
       opts.set(c.contractor_id, { id: c.contractor_id, name: label, searchText: label, badge: 0 });
     }
-    for (const it of items) {
+    for (const it of tabItems) {
       const id = vendorOf(it);
       if (id && !opts.has(id)) {
         const name = it.contractor_name.trim();
@@ -150,10 +173,10 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
       if (o) o.badge += 1;
     }
     return Array.from(opts.values()).sort(billsFirst);
-  }, [contractors, items, projectItems, vendorOf]);
+  }, [contractors, tabItems, projectItems, vendorOf]);
   const projectOptions = useMemo(() => {
     const opts = new Map();
-    for (const it of items) {
+    for (const it of tabItems) {
       if (it.project_id && !opts.has(it.project_id)) {
         opts.set(it.project_id, { id: it.project_id, name: it.project_name || '—', badge: 0 });
       }
@@ -163,7 +186,7 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
       if (o) o.badge += 1;
     }
     return Array.from(opts.values()).sort(billsFirst);
-  }, [items, vendorItems]);
+  }, [tabItems, vendorItems]);
 
   // Reset a filter whose entry is gone from its list, after a release, a tab
   // change or the contractor list arriving.
@@ -177,9 +200,18 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
   // Shared by the desktop table and the phone cards.
   const statusBadge = (r) => (r.status === 'approved' ? (
     <Badge variant="outline" className="text-[10px] bg-emerald-50 text-emerald-700 border-emerald-200">Released</Badge>
+  ) : r.is_partially_paid ? (
+    <Badge variant="outline" className="text-[10px] bg-yellow-50 text-yellow-800 border-yellow-300 whitespace-nowrap">Part-paid</Badge>
   ) : (
     <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200">Pending</Badge>
   ));
+  // Part-paid bill: what has gone out (in how many parts) and the balance.
+  const partPaidNote = (r) => r.is_partially_paid && (
+    <div className="text-[10px] font-normal mt-0.5 leading-tight" data-testid={`alp-part-paid-${r.request_id}`}>
+      <p className="text-emerald-700">Paid {fmt(r.partial_paid)}{(r.partial_payments || []).length > 1 ? ` · ${r.partial_payments.length} parts` : ''}</p>
+      <p className="text-amber-700 font-semibold">Balance {fmt(r.outstanding)}</p>
+    </div>
+  );
   const rabBadges = (r) => (
     <>
       <Badge variant="outline" className="text-[10px] bg-violet-50 text-violet-700 border-violet-200 font-mono whitespace-nowrap">{r.rab_number}</Badge>
@@ -213,14 +245,16 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
   ) : (
     <span className="break-words">{r.stage_name}</span>
   ));
-  const toReleaseNote = (r) => r.is_multi_stage && r.bill_total !== r.pending_amount && r.pending_amount > 0 && (
+  const toReleaseNote = (r) => !r.is_partially_paid && r.is_multi_stage && r.bill_total !== r.pending_amount && r.pending_amount > 0 && (
     <p className="text-[9px] text-amber-600 font-normal italic mt-0.5">
       ₹{(r.pending_amount || 0).toLocaleString('en-IN')} to release
     </p>
   );
   const actionButton = (r, testId) => (
-    <Button size="sm" className="h-7 text-xs gap-1 bg-green-600 hover:bg-green-700" onClick={() => setOpen(r)} data-testid={testId}>
-      {r.status === 'planning_approved' ? <><Send className="h-3 w-3" /> Release</> : <>View</>}
+    <Button size="sm" className={`h-7 text-xs gap-1 ${r.is_partially_paid ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-green-600 hover:bg-green-700'}`} onClick={() => setOpen(r)} data-testid={testId}>
+      {r.status === 'planning_approved'
+        ? <><Send className="h-3 w-3" /> {r.is_partially_paid ? 'Pay Balance' : 'Release'}</>
+        : <>View</>}
     </Button>
   );
   const singleReleaseNote = (r) => r.is_multi_stage && r.status === 'planning_approved' && (
@@ -234,7 +268,12 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
           <button onClick={() => setTab('pending')}
             className={`px-3 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors ${tab === 'pending' ? 'border-amber-600 text-amber-700 bg-amber-50/50' : 'border-transparent text-gray-500 hover:text-gray-700'}`}
             data-testid="alp-tab-pending">
-            Pending Release {tab === 'pending' && visibleItems.length > 0 && <Badge variant="outline" className="ml-1.5 bg-amber-100 text-amber-700 border-amber-300 text-[10px]">{visibleItems.length}</Badge>}
+            Pending Release {openCounts?.pending > 0 && <Badge variant="outline" className="ml-1.5 bg-amber-100 text-amber-700 border-amber-300 text-[10px]">{openCounts.pending}</Badge>}
+          </button>
+          <button onClick={() => setTab('partial')}
+            className={`px-3 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors ${tab === 'partial' ? 'border-amber-600 text-amber-700 bg-amber-50/50' : 'border-transparent text-gray-500 hover:text-gray-700'}`}
+            data-testid="alp-tab-partial">
+            Partial Payment {openCounts?.partial > 0 && <Badge variant="outline" className="ml-1.5 bg-yellow-100 text-yellow-800 border-yellow-300 text-[10px]">{openCounts.partial}</Badge>}
           </button>
           {!pendingOnly && <>
           <button onClick={() => setTab('released')}
@@ -272,13 +311,17 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
       <Card>
         <CardHeader className="p-3 pb-2">
           <CardTitle className="text-sm flex items-center gap-2">
-            <Banknote className="h-4 w-4 text-green-600" /> Labour Payment Releases · {visibleItems.length}
+            <Banknote className="h-4 w-4 text-green-600" /> {tab === 'partial' ? 'Partially Paid Labour Bills' : 'Labour Payment Releases'} · {visibleItems.length}
           </CardTitle>
-          <CardDescription className="text-[11px]">Forwarded by Planning. Choose payment method, vendor & process release.</CardDescription>
+          <CardDescription className="text-[11px]">
+            {tab === 'partial'
+              ? 'Part of the bill is paid. Pay the balance in one go or in more parts; it moves to Released once fully paid.'
+              : 'Forwarded by Planning. Choose payment method, vendor & process release — pay less than the bill to release it in parts.'}
+          </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
           {loading ? <p className="text-center text-xs text-gray-400 py-8">Loading...</p>
-          : visibleItems.length === 0 ? <p className="text-center text-xs text-gray-400 py-10">No {tab === 'pending' ? 'pending' : tab === 'released' ? 'released' : ''} payments{vendorPick ? ` for ${vendorPick.name}` : ''}{projectPick ? ` in ${projectPick.name}` : ''}</p>
+          : visibleItems.length === 0 ? <p className="text-center text-xs text-gray-400 py-10">No {tab === 'pending' ? 'pending' : tab === 'partial' ? 'partially paid' : tab === 'released' ? 'released' : ''} payments{vendorPick ? ` for ${vendorPick.name}` : ''}{projectPick ? ` in ${projectPick.name}` : ''}</p>
           : (
             <>
             {/* Nov 3 2026 — phones and tablets get one card per bill; the
@@ -294,6 +337,7 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
                     <div className="text-right shrink-0">
                       <p className="font-bold text-sm text-amber-700">{fmt(r.amount)}</p>
                       {toReleaseNote(r)}
+                      {partPaidNote(r)}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 flex-wrap">
@@ -375,6 +419,7 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
                       <td className="px-3 py-2.5 text-right font-bold text-amber-700 whitespace-nowrap">
                         {fmt(r.amount)}
                         {toReleaseNote(r)}
+                        {partPaidNote(r)}
                       </td>
                       <td className="px-3 py-2.5 text-right font-bold text-amber-600 whitespace-nowrap">{fmt(r.suspense_balance)}</td>
                       <td className="px-3 py-2.5 text-right">

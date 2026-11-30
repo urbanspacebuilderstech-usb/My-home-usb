@@ -1777,6 +1777,7 @@ def _apply_rab_bill_revert(wo: Dict[str, Any], plan: Dict[str, Any], user_id: st
     """Mutates `wo` in place: bill PRs back to planning_approved (the state
     just before release), stage rollups recomputed exactly as the release
     endpoint computes them, paid_amount reduced by what was still counted."""
+    from routes.projects import stage_payment_rollups
     ids = set(plan["request_ids"])
     for stg in wo.get("stages") or []:
         for pr in stg.get("payment_requests") or []:
@@ -1787,12 +1788,93 @@ def _apply_rab_bill_revert(wo: Dict[str, Any], plan: Dict[str, Any], user_id: st
                 pr["reverted_by_accountant_at"] = now
                 pr["reverted_by_accountant_id"] = user_id
         if stg.get("stage_id") in plan["stage_ids"]:
-            prs = stg.get("payment_requests") or []
-            stg["amount_released"] = sum(p.get("approved_amount", 0) for p in prs if p.get("status") == "approved")
-            stg["amount_pending"] = sum(p.get("amount", 0) for p in prs
-                                        if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+            stg["amount_released"], stg["amount_pending"] = stage_payment_rollups(stg)
     wo["paid_amount"] = max(0.0, round(float(wo.get("paid_amount") or 0)
                                        - plan["paid_reduction"] - extra_paid_reduction, 2))
+
+
+# Statuses a cashbook row no longer counts in — taking such a row back again
+# must not reverse its money a second time.
+_PART_ROW_NOT_LIVE = {"rejected", "accountant_rejected", "accounts_rejected", "under_correction", "cheque_bounced"}
+
+
+def _mark_installment_reversed(installments: List[Dict[str, Any]], installment_id: Optional[str],
+                               amount: float) -> List[Dict[str, Any]]:
+    out = []
+    for ins in installments or []:
+        if installment_id and ins.get("installment_id") == installment_id:
+            ins = dict(ins)
+            ins["reversed_amount"] = round(float(ins.get("reversed_amount") or 0) + amount, 2)
+            if ins["reversed_amount"] >= float(ins.get("allocated_amount") or 0) - 0.5:
+                ins["status"] = "reversed"
+        out.append(ins)
+    return out
+
+
+def apply_installment_reversal(wo: Dict[str, Any], rec_exp: Dict[str, Any], amount: float,
+                               now: str, user_id: Optional[str], event: str,
+                               reason: str = "") -> Dict[str, Any]:
+    """Take one part-payment cashbook row (or `amount` of it) back off its
+    RAB(s). Mutates `wo`; the caller saves stages + paid_amount.
+
+    Nov 30 2026 — a bill paid in parts must get back only the money that
+    failed (bounce) or was taken back (send-back / delete), never the whole
+    bill: the other parts were paid and stay paid. The row's
+    `installment_allocations` say how much of it went to each sibling.
+      • RAB still open (planning_approved): its part-paid figure drops.
+      • RAB already cleared (approved): it reopens with everything else
+        still counted as part-paid, so only this row's share is owed again.
+    A row already taken back (same expense_id) is skipped.
+    """
+    from routes.projects import rab_partial_paid, rab_payable_amount, stage_payment_rollups
+    allocs = rec_exp.get("installment_allocations") or []
+    expense_id = rec_exp.get("expense_id")
+    row_amount = float(rec_exp.get("amount") or 0)
+    ratio = 1.0 if row_amount <= 0.005 else min(1.0, max(0.0, float(amount) / row_amount))
+    take = {a.get("request_id"): round(float(a.get("amount") or 0) * ratio, 2) for a in allocs}
+    iid = rec_exp.get("installment_id")
+    summary = {"request_ids": [], "amount": 0.0, "reopened": [], "skipped": False}
+    touched_stage_ids = set()
+    for stg in wo.get("stages") or []:
+        for pr in stg.get("payment_requests") or []:
+            rid = pr.get("request_id")
+            if rid not in take:
+                continue
+            reversals = list(pr.get("part_payment_reversals") or [])
+            if expense_id and any(r.get("expense_id") == expense_id for r in reversals):
+                summary["skipped"] = True
+                continue
+            t = take[rid]
+            if pr.get("status") == "approved":
+                payable = rab_payable_amount(pr)
+                pr["partial_payments"] = _mark_installment_reversed(
+                    pr.get("paid_installments") or pr.get("partial_payments") or [], iid, t)
+                pr["paid_installments"] = []
+                pr["status"] = "planning_approved"
+                pr["partial_paid_amount"] = round(max(0.0, payable - t), 2)
+                pr["approved_amount"] = 0
+                pr["released_at"] = None
+                pr["released_by"] = None
+                pr["accountant_approved_at"] = None
+                pr["reverted_by_accountant_at"] = now
+                pr["reverted_by_accountant_id"] = user_id
+                summary["reopened"].append(rid)
+            elif pr.get("status") == "planning_approved":
+                pr["partial_paid_amount"] = round(max(0.0, rab_partial_paid(pr) - t), 2)
+                pr["partial_payments"] = _mark_installment_reversed(pr.get("partial_payments") or [], iid, t)
+            else:
+                continue
+            reversals.append({"expense_id": expense_id, "installment_id": iid, "amount": t,
+                              "event": event, "reason": reason, "at": now, "by": user_id})
+            pr["part_payment_reversals"] = reversals
+            touched_stage_ids.add(stg.get("stage_id"))
+            summary["request_ids"].append(rid)
+            summary["amount"] = round(summary["amount"] + t, 2)
+    for stg in wo.get("stages") or []:
+        if stg.get("stage_id") in touched_stage_ids:
+            stg["amount_released"], stg["amount_pending"] = stage_payment_rollups(stg)
+    wo["paid_amount"] = max(0.0, round(float(wo.get("paid_amount") or 0) - summary["amount"], 2))
+    return summary
 
 
 @router.delete("/cashbook/expense/{expense_type}/{record_id}")
@@ -1867,7 +1949,20 @@ async def delete_cashbook_expense(expense_type: str, record_id: str, user: User 
                 if wo_id and stage_id and req_id:
                     wo_doc = await db.project_work_orders.find_one(
                         {"work_order_id": wo_id}, {"_id": 0, "stages": 1, "paid_amount": 1})
-                    if wo_doc:
+                    if wo_doc and existing.get("installment_allocations"):
+                        # Nov 30 2026 — one part of a bill paid in parts:
+                        # only this row's money comes back, the other parts
+                        # stay paid. A row already out of the Cashbook
+                        # (bounced, rejected) was reversed when it left.
+                        if (existing.get("status") or "").lower() not in _PART_ROW_NOT_LIVE:
+                            apply_installment_reversal(
+                                wo_doc, existing, float(existing.get("amount") or 0),
+                                datetime.now(timezone.utc).isoformat(), user.user_id, "sent_back",
+                                f"expense {record_id} taken back from the Cashbook")
+                            await db.project_work_orders.update_one(
+                                {"work_order_id": wo_id},
+                                {"$set": {"stages": wo_doc["stages"], "paid_amount": wo_doc["paid_amount"]}})
+                    elif wo_doc:
                         rev_plan = _plan_rab_bill_revert(wo_doc, req_id)
                         if rev_plan["request_ids"]:
                             _apply_rab_bill_revert(wo_doc, rev_plan, user.user_id,
@@ -8341,6 +8436,32 @@ async def reopen_labour_rab_after_bounce(rec_exp: Dict[str, Any], cheque: Dict[s
     if amount <= 0.005:
         return None
 
+    # Nov 30 2026 — one part of a bill paid in parts bounced: take back only
+    # that part (the other parts were paid), whether the bill is still open
+    # in Partial Payment or had been cleared.
+    if rec_exp.get("installment_allocations"):
+        res = apply_installment_reversal(wo, rec_exp, amount, now, None, "cheque_bounced", reason)
+        if not res["request_ids"]:
+            return None
+        bounce_entry = {
+            "cheque_id": cheque.get("cheque_id"), "cheque_number": cheque.get("cheque_number"),
+            "amount": amount, "reason": reason, "bounced_at": now,
+            "expense_id": rec_exp.get("expense_id"),
+        }
+        for stg in wo.get("stages", []) or []:
+            for pr in stg.get("payment_requests", []) or []:
+                if pr.get("request_id") in res["request_ids"]:
+                    pr["bounce_history"] = list(pr.get("bounce_history") or []) + [bounce_entry]
+                    pr["reopened_after_bounce_at"] = now
+        await db.project_work_orders.update_one(
+            {"work_order_id": wo.get("work_order_id")},
+            {"$set": {"stages": wo["stages"], "paid_amount": wo["paid_amount"], "updated_at": now}})
+        first = next((pr for stg in wo.get("stages", []) or [] for pr in stg.get("payment_requests", []) or []
+                      if pr.get("request_id") == req_id), {})
+        return {"request_id": req_id, "rab_number": first.get("rab_number"),
+                "reopened_amount": res["amount"], "part_payment": True,
+                "settled_before_bounce": None}
+
     target_pr = None
     for stg in wo.get("stages", []) or []:
         for pr in stg.get("payment_requests", []) or []:
@@ -9505,9 +9626,9 @@ async def reverse_cheque_suspense_fallout(cheque_id: str, payload: ChequeSuspens
         if not wo:
             continue
         total_paid = 0.0
+        from routes.projects import stage_payment_rollups
         for stg in wo.get("stages", []):
-            released = sum(float(p.get("approved_amount", 0) or 0) for p in stg.get("payment_requests", []) if p.get("status") == "approved")
-            pending = sum(float(p.get("amount", 0) or 0) for p in stg.get("payment_requests", []) if p.get("status") in ["requested", "pm_approved", "qc_approved", "planning_approved"])
+            released, pending = stage_payment_rollups(stg)
             stg["amount_released"] = released
             stg["amount_pending"] = pending
             total_paid += released
