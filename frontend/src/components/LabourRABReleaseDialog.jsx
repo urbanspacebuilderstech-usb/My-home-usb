@@ -101,7 +101,12 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
   const entriesMatch = Math.abs(entriesSum - payable) < 0.5;
   // Less than the balance → a part payment; the rest stays under Partial Payment.
   const releaseNow = Math.round((usedSuspense + entriesSum) * 100) / 100;
-  const isPartPayment = !entriesMatch && entries.length > 0 && entriesSum > 0 && entriesSum < payable - 0.5;
+  // Dec 9 2026 — suspense alone also counts: with ₹5,000 suspense applied to
+  // a ₹35,400 bill and no method row, the button stayed disabled and the
+  // suspense could not be released (Yuvaraj, RAB-10). The backend already
+  // takes an empty payment_entries with release_amount = the suspense.
+  const isPartPayment = !entriesMatch && entriesSum < payable - 0.5
+    && (entries.length > 0 ? entriesSum > 0 : usedSuspense > 0.5);
   const balanceAfter = Math.max(0, approvedAmount - releaseNow);
   const canRelease = entriesMatch || isPartPayment;
   const chequeExcess = useMemo(() => {
@@ -124,7 +129,7 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
     // Feb 20 2026 — Allow empty payment_entries when the full bill is
     // covered by suspense (payable = 0). Otherwise still require at least
     // one method row.
-    if (entries.length === 0 && payable > 0) { toast.error('Add at least one payment method'); return; }
+    if (entries.length === 0 && payable > 0 && !isPartPayment) { toast.error('Add at least one payment method'); return; }
     if (!canRelease) {
       toast.error(`Sum of entries (${fmt(entriesSum)}) is more than the balance to pay (${fmt(payable)})`); return;
     }
@@ -435,7 +440,7 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
               >
                 Reject
               </Button>
-              <Button className={isPartPayment ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-emerald-600 hover:bg-emerald-700'} onClick={submit} disabled={submitting || loading || !ctx || !canRelease || (entries.length === 0 && payable > 0)} data-testid="rab-rel-submit">
+              <Button className={isPartPayment ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-emerald-600 hover:bg-emerald-700'} onClick={submit} disabled={submitting || loading || !ctx || !canRelease || (entries.length === 0 && payable > 0 && !isPartPayment)} data-testid="rab-rel-submit">
                 <CheckCircle className="h-3.5 w-3.5 mr-1" />
                 {submitting ? 'Releasing…' : isPartPayment ? `Release Part Payment (${fmt(releaseNow)})` : 'Process Release'}
               </Button>
