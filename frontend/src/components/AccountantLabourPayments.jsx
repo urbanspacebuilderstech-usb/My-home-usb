@@ -245,9 +245,15 @@ export default function AccountantLabourPayments({ pendingOnly = false }) {
   ) : (
     <span className="break-words">{r.stage_name}</span>
   ));
-  const toReleaseNote = (r) => !r.is_partially_paid && r.is_multi_stage && r.bill_total !== r.pending_amount && r.pending_amount > 0 && (
-    <p className="text-[9px] text-amber-600 font-normal italic mt-0.5">
-      ₹{(r.pending_amount || 0).toLocaleString('en-IN')} to release
+  // Dec 9 2026 — a single-stage bill reopened after a cheque bounce owes only
+  // the failed leg (`outstanding`), not the whole bill in `amount`: RAB-19
+  // (Rafikul, Mr Manimaran) read ₹25,000 here while Release asked ₹2,000.
+  const toReleaseNote = (r) => !r.is_partially_paid && (r.is_multi_stage
+    ? r.bill_total !== r.pending_amount && r.pending_amount > 0
+    : r.status === 'planning_approved' && r.outstanding > 0 && r.outstanding < (r.amount || 0) - 0.5) && (
+    <p className="text-[9px] text-amber-600 font-normal italic mt-0.5" data-testid={`alp-to-release-${r.request_id}`}>
+      ₹{((r.is_multi_stage ? r.pending_amount : r.outstanding) || 0).toLocaleString('en-IN')} to release
+      {!r.is_multi_stage && <span className="not-italic"> · rest already paid</span>}
     </p>
   );
   const actionButton = (r, testId) => (

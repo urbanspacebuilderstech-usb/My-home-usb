@@ -381,6 +381,18 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
                   onChequeOpenRequested={reload}
                   allowPartial
                 />
+                {/* Dec 9 2026 — say why the button is off when the rows pay more
+                    than is due; suspense applied by default often covers it all
+                    (RAB-19: ₹2,000 due, ₹2,000 suspense, + ₹10 cash). */}
+                {entriesSum > payable + 0.5 && (
+                  <div className="bg-red-50 border border-red-300 rounded p-2 text-xs text-red-800" data-testid="rab-rel-overpay-notice">
+                    <span className="font-semibold">Too much:</span> the payment rows total {fmt(entriesSum)}, but only {fmt(payable)} is left to pay
+                    {usedSuspense > 0.5 && <> after {fmt(usedSuspense)} suspense</>}.
+                    {payable < 0.5
+                      ? ' Suspense already covers this bill — remove the payment row to release it.'
+                      : ` Lower the rows to ${fmt(payable)}${usedSuspense > 0.5 ? ', or apply less suspense' : ''}.`}
+                  </div>
+                )}
                 {isPartPayment && (
                   <div className="bg-yellow-50 border border-yellow-300 rounded p-2 text-xs text-yellow-900" data-testid="rab-rel-part-notice">
                     <span className="font-semibold">Part payment:</span> {fmt(releaseNow)} now
