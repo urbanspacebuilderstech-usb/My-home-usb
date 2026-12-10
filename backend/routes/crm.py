@@ -905,6 +905,42 @@ async def get_priority_board(rnr_min: int = 3, user: User = Depends(get_current_
     }
 
 
+def _live_appointment_booked_at(lead, presales_ids_with_sales_copy):
+    """When this Pre-Sales lead's CURRENT appointment was booked, or None if
+    it has none any more.
+
+    Dec 10 2026 — when a client reschedules, Pre-Sales moves the lead back out
+    of Appointment Booked. That deletes the Sales copy, but the old
+    stg_appointment entry stays in stage_history, so Sales Masterview kept
+    counting (and listing) the cancelled appointment. A booking is live while
+    the lead still sits in Appointment Booked or still has a Sales copy
+    (forward link, or a Sales lead pointing back at it — legacy leads lack the
+    forward link). The rollback deletes the copy and unsets the link, so a
+    reversed booking drops out here. A re-booking counts once, on its latest
+    date.
+    """
+    if lead.get("stage_type") != "pre_sales":
+        return None
+    still_booked = (
+        lead.get("current_stage_id") == "stg_appointment"
+        or lead.get("transferred_to_lead_id")
+        or lead.get("lead_id") in presales_ids_with_sales_copy
+    )
+    if not still_booked:
+        return None
+    for h in reversed(lead.get("stage_history") or []):
+        if h.get("stage_id") == "stg_appointment":
+            return h.get("moved_at")
+    return None
+
+
+def _presales_ids_with_sales_copy(all_leads):
+    return {
+        l["transferred_from_lead_id"] for l in all_leads
+        if l.get("stage_type") == "sales" and l.get("transferred_from_lead_id")
+    }
+
+
 @router.get("/crm/sales-masterview/summary")
 async def get_sales_masterview_summary(
     start_date: Optional[str] = None,
@@ -921,7 +957,9 @@ async def get_sales_masterview_summary(
                     "Appointment Booked" (stg_appointment) in range — via
                     stage_history rather than current_stage_id, so a lead
                     that has since moved further along the pipeline still
-                    counts for the day it was actually booked.
+                    counts for the day it was actually booked. Bookings
+                    Pre-Sales reversed are left out (see
+                    _live_appointment_booked_at).
     - Proposal    = "RE - Client Data" — Sales leads whose stage_history
                     shows the RE proposal reached "RE - Client"
                     (stg_re_to_client) in range.
@@ -945,8 +983,10 @@ async def get_sales_masterview_summary(
         return True
 
     all_leads = await db.leads.find(
-        {}, {"_id": 0, "lead_id": 1, "stage_type": 1, "created_at": 1, "stage_history": 1},
+        {}, {"_id": 0, "lead_id": 1, "stage_type": 1, "created_at": 1, "stage_history": 1,
+             "current_stage_id": 1, "transferred_to_lead_id": 1, "transferred_from_lead_id": 1},
     ).to_list(50000)
+    with_sales_copy = _presales_ids_with_sales_copy(all_leads)
 
     leads_count = 0
     appointment_count = 0
@@ -955,15 +995,14 @@ async def get_sales_masterview_summary(
     for l in all_leads:
         if l.get("stage_type") == "pre_sales" and _in_range(l.get("created_at")):
             leads_count += 1
+        if _in_range(_live_appointment_booked_at(l, with_sales_copy)):
+            appointment_count += 1
         seen = set()
         for h in (l.get("stage_history") or []):
             sid = h.get("stage_id")
             if sid in seen or not _in_range(h.get("moved_at")):
                 continue
-            if sid == "stg_appointment":
-                appointment_count += 1
-                seen.add(sid)
-            elif sid == "stg_re_to_client":
+            if sid == "stg_re_to_client":
                 proposal_count += 1
                 seen.add(sid)
             elif sid in ("stg_payment_collect", "stg_accountant_approval") and "sales" not in seen:
@@ -1032,10 +1071,16 @@ async def get_sales_masterview_rows(
         for l in all_leads:
             if l.get("stage_type") == "pre_sales" and _in_range(l.get("created_at")):
                 rows.append(_row(l, l.get("created_at")))
+    elif category == "appointments":
+        # Same rule as the summary count: live bookings only.
+        with_sales_copy = _presales_ids_with_sales_copy(all_leads)
+        for l in all_leads:
+            booked_at = _live_appointment_booked_at(l, with_sales_copy)
+            if _in_range(booked_at):
+                rows.append(_row(l, booked_at))
     else:
         # Same stage sets as the funnel counts above.
         target_stages = {
-            "appointments": {"stg_appointment"},
             "proposals": {"stg_re_to_client"},
             "sales": {"stg_payment_collect", "stg_accountant_approval"},
         }[category]
@@ -1275,6 +1320,95 @@ async def _auto_move_due_presales_followups(user: User):
         logger.error(f"Pre-Sales follow-up auto-move error: {e}")
 
 
+# Dec 10 2026 — "new lead" notification for Pre-Sales. Leads reach Pre-Sales
+# through many doors (Add Lead, admin Add Lead, CSV, three Google Sheets
+# imports, the background auto-sync in server.py) and none of them told the
+# assignee. Rather than patch every door, a lead is announced the first time
+# its assignee's app polls (the bell, or the 15s Pre-Sales board refresh):
+# each fresh lead is claimed once with new_lead_notified, gets a bell
+# notification linking to it, and is_new_for_assignee drives the NEW badge on
+# the card until the assignee opens it (POST /crm/leads/{id}/seen). Leads the
+# user added themselves are claimed silently. Only leads created in the last
+# NEW_LEAD_LOOKBACK count, so switching this on doesn't announce old ones.
+NEW_LEAD_LOOKBACK = timedelta(hours=24)
+NEW_LEAD_NOTIFY_ONE_BY_ONE = 5
+
+
+async def notify_new_assigned_leads(user_id: str) -> int:
+    if not user_id or not _scan_due(f"new_lead_notify:{user_id}", every_seconds=10):
+        return 0
+    now = datetime.now(timezone.utc)
+    since = now - NEW_LEAD_LOOKBACK
+    candidates = await db.leads.find(
+        {
+            "assigned_to": user_id,
+            "stage_type": "pre_sales",
+            "new_lead_notified": {"$ne": True},
+            # created_at is a BSON date on most paths, an ISO string on some.
+            "$or": [{"created_at": {"$gte": since}}, {"created_at": {"$gte": since.isoformat()}}],
+        },
+        {"_id": 0, "lead_id": 1, "name": 1, "source": 1, "city": 1, "created_by": 1},
+    ).to_list(500)
+    fresh = []
+    for l in candidates:
+        own = l.get("created_by") == user_id
+        claim = {"new_lead_notified": True}
+        if not own:
+            claim["is_new_for_assignee"] = True
+        # Claim atomically so two concurrent polls can't both announce it.
+        res = await db.leads.update_one(
+            {"lead_id": l["lead_id"], "new_lead_notified": {"$ne": True}}, {"$set": claim}
+        )
+        if res.modified_count and not own:
+            fresh.append(l)
+    if not fresh:
+        return 0
+
+    def _notif(title, message, ref=None, link="/crm-pre-sales"):
+        return {
+            "notification_id": f"notif_{uuid.uuid4().hex[:12]}",
+            "user_id": user_id,
+            "title": title,
+            "message": message,
+            "type": "new_lead",
+            "reference_id": ref,
+            "link": link,
+            "read": False,
+            "is_read": False,
+            "created_at": now,
+        }
+
+    if len(fresh) <= NEW_LEAD_NOTIFY_ONE_BY_ONE:
+        docs = []
+        for l in fresh:
+            where = " · ".join(x for x in [(l.get("source") or "").replace("_", " "), l.get("city")] if x)
+            docs.append(_notif(
+                "New Lead",
+                f"New lead assigned: {l.get('name') or 'Unnamed'}" + (f" ({where})" if where else ""),
+                l["lead_id"], f"/crm-pre-sales?lead={l['lead_id']}",
+            ))
+    else:
+        names = ", ".join((l.get("name") or "Unnamed") for l in fresh[:3])
+        docs = [_notif("New Leads", f"{len(fresh)} new leads assigned to you: {names} and {len(fresh) - 3} more")]
+    await db.notifications.insert_many(docs)
+    return len(fresh)
+
+
+@router.post("/crm/leads/{lead_id}/seen")
+async def mark_lead_seen(lead_id: str, user: User = Depends(get_current_user)):
+    """The assignee opened the lead: clear its NEW badge and its new-lead
+    bell notification."""
+    res = await db.leads.update_one(
+        {"lead_id": lead_id, "assigned_to": user.user_id, "is_new_for_assignee": True},
+        {"$unset": {"is_new_for_assignee": ""}, "$set": {"seen_by_assignee_at": datetime.now(timezone.utc)}},
+    )
+    await db.notifications.update_many(
+        {"user_id": user.user_id, "type": "new_lead", "reference_id": lead_id},
+        {"$set": {"read": True, "is_read": True}},
+    )
+    return {"cleared": bool(res.modified_count)}
+
+
 @router.get("/crm/pre-sales/leads")
 async def get_pre_sales_leads(
     stage_id: Optional[str] = None,
@@ -1297,6 +1431,10 @@ async def get_pre_sales_leads(
         await _redistribute_stale_rnr_leads()
     if _scan_due(f"presales_followup_scan:{user.user_id if user.role == 'pre_sales' else 'all'}"):
         await _auto_move_due_presales_followups(user)
+    try:
+        await notify_new_assigned_leads(user.user_id)
+    except Exception as e:
+        logger.error(f"New-lead notify error: {e}")
     
     query = {"stage_type": "pre_sales"}
     
@@ -1677,6 +1815,17 @@ async def update_lead_stage(lead_id: str, data: LeadStageUpdate, user: User = De
             update["appointment_date"] = data.appointment_date
         if data.appointment_time:
             update["appointment_time"] = data.appointment_time
+        # Dec 10 2026 — the Pre-Sales lead only got the flat date/time, so its
+        # Appointment panel (and Edit Appointment) started empty while the
+        # Sales copy had the full record. Keep both copies identical.
+        if data.appointment_date:
+            update["appointment"] = {
+                "appointment_date": data.appointment_date,
+                "appointment_time": data.appointment_time,
+                "appointment_type": data.appointment_type,
+                "booked_by": user.user_id,
+                "booked_at": datetime.now(timezone.utc).isoformat(),
+            }
     
     # Sales Office Visit: store date/time/location and sync to Pre-Sales
     if data.stage_id == "stg_sales_office_visit":
@@ -2885,11 +3034,106 @@ async def complete_site_visit(lead_id: str, user: User = Depends(get_current_use
             "site_visit_data.visit_status": "completed",
             "site_visit_data.completed_at": now.isoformat(),
             "site_visit_data.completed_by": user.user_id,
+            "site_visit_data.completed_by_name": user.name,
             "stage_history": stage_history,
             "updated_at": now
         }}
     )
+    # Dec 10 2026 — tell the salesperson, whose lead just moved on its own.
+    if lead.get("assigned_to") and lead["assigned_to"] != user.user_id:
+        report = (lead.get("site_visit_data") or {}).get("report") or {}
+        extras = []
+        if report.get("photos"):
+            extras.append(f"{len(report['photos'])} photo(s)")
+        if report.get("plot_area_sqft"):
+            extras.append(f"plot {report['plot_area_sqft']:g} sq.ft")
+        try:
+            await create_notification(
+                lead["assigned_to"],
+                f"Site visit for '{lead.get('name', '')}' completed by {user.name}"
+                + (f" — {', '.join(extras)}" if extras else ""),
+            )
+        except Exception:
+            pass
     return {"message": "Site visit completed"}
+
+
+SITE_VISIT_UPLOAD_PREFIX = "/api/uploads/file/"
+ROAD_FACINGS = {"north", "south", "east", "west", "north_east", "north_west", "south_east", "south_west"}
+
+
+class SiteVisitReportFile(BaseModel):
+    url: str
+    name: Optional[str] = None
+
+
+class SiteVisitReportInput(BaseModel):
+    plot_length_ft: Optional[float] = None
+    plot_width_ft: Optional[float] = None
+    road_facing: Optional[str] = None
+    road_width_ft: Optional[float] = None
+    notes: Optional[str] = None
+    photos: List[SiteVisitReportFile] = []
+    sketches: List[SiteVisitReportFile] = []
+
+
+@router.put("/crm/leads/{lead_id}/site-visit-report")
+async def save_site_visit_report(lead_id: str, data: SiteVisitReportInput, user: User = Depends(get_current_user)):
+    """Dec 10 2026 — site photos, measurement sketches and plot measurements
+    from a Sales lead's site visit. Entered by the engineer the visit is
+    assigned to (before/after Mark Done); shown to Sales on the lead's
+    Site Visit card. Replaces the whole report each time."""
+    if user.role not in [UserRole.SITE_ENGINEER, UserRole.SR_SITE_ENGINEER, UserRole.SUPER_ADMIN,
+                         UserRole.PLANNING, UserRole.PLANNING_PERSON]:
+        raise HTTPException(status_code=403, detail="Only the visiting engineer can add the site visit report")
+    lead = await db.leads.find_one({"lead_id": lead_id}, {"_id": 0, "site_visit_data": 1, "site_visits": 1})
+    sv = (lead or {}).get("site_visit_data")
+    if not sv:
+        raise HTTPException(status_code=404, detail="Lead or site visit not found")
+    if user.role != UserRole.SUPER_ADMIN and user.user_id not in {
+        sv.get("sr_engineer_id"), sv.get("jr_engineer_id"), sv.get("site_engineer_id")
+    }:
+        raise HTTPException(status_code=403, detail="This site visit is not assigned to you")
+
+    for n in ("plot_length_ft", "plot_width_ft", "road_width_ft"):
+        v = getattr(data, n)
+        if v is not None and not (0 < v < 100000):
+            raise HTTPException(status_code=400, detail=f"{n.replace('_', ' ')} must be a positive number")
+    facing = (data.road_facing or "").strip().lower() or None
+    if facing and facing not in ROAD_FACINGS:
+        raise HTTPException(status_code=400, detail="Invalid road facing")
+    files = {}
+    for kind in ("photos", "sketches"):
+        items = getattr(data, kind)
+        if len(items) > 30:
+            raise HTTPException(status_code=400, detail=f"At most 30 {kind}")
+        # Only files uploaded through /uploads/image — never an arbitrary URL.
+        if any(not f.url.startswith(SITE_VISIT_UPLOAD_PREFIX) or ".." in f.url for f in items):
+            raise HTTPException(status_code=400, detail="Upload images through the app")
+        files[kind] = [{"url": f.url, "name": (f.name or "")[:200]} for f in items]
+
+    now = datetime.now(timezone.utc)
+    area = (round(data.plot_length_ft * data.plot_width_ft, 2)
+            if data.plot_length_ft and data.plot_width_ft else None)
+    report = {
+        "plot_length_ft": data.plot_length_ft,
+        "plot_width_ft": data.plot_width_ft,
+        "plot_area_sqft": area,
+        "road_facing": facing,
+        "road_width_ft": data.road_width_ft,
+        "notes": (data.notes or "").strip()[:2000],
+        **files,
+        "updated_by": user.user_id,
+        "updated_by_name": user.name,
+        "updated_at": now.isoformat(),
+    }
+    update = {"site_visit_data.report": report, "updated_at": now}
+    # Keep the matching entry of the visit history in step.
+    history = (lead or {}).get("site_visits") or []
+    if history and history[-1].get("assigned_at") == sv.get("assigned_at"):
+        update[f"site_visits.{len(history) - 1}.report"] = report
+    await db.leads.update_one({"lead_id": lead_id}, {"$set": update})
+    return {"message": "Site visit report saved", "report": report}
 
 @router.get("/crm/my-site-visits")
 async def get_my_site_visits(user: User = Depends(get_current_user)):
@@ -2933,7 +3177,10 @@ async def get_my_site_visits(user: User = Depends(get_current_user)):
             "jr_engineer_name": sv.get("jr_engineer_name"),
             "jr_engineer_phone": sv.get("jr_engineer_phone"),
             "current_stage_id": lead.get("current_stage_id"),
-            "assigned_to_me_as": "sr" if sv.get("sr_engineer_id") == user.user_id else ("jr" if sv.get("jr_engineer_id") == user.user_id else "other")
+            "report": sv.get("report"),
+            # "se" = Site Engineer of an Our-Projects visit (was "other", so
+            # they never got a Mark Done button).
+            "assigned_to_me_as": "sr" if sv.get("sr_engineer_id") == user.user_id else ("jr" if sv.get("jr_engineer_id") == user.user_id else ("se" if sv.get("site_engineer_id") == user.user_id else "other"))
         }
         
         if visit_date == today_str:
@@ -3332,6 +3579,10 @@ async def reassign_lead(lead_id: str, data: LeadReassignInput, user: User = Depe
         {"$set": {
             "assigned_to": data.new_owner_user_id,
             "assigned_to_name": new_owner_name,
+            # Dec 10 2026 — NEW badge for the new owner; the reassign message
+            # below is their notification, so don't announce it again.
+            "is_new_for_assignee": True,
+            "new_lead_notified": True,
             "previous_owner": old_owner_id,
             "reassigned_at": now_iso,
             "reassigned_by": user.user_id,
@@ -3389,22 +3640,81 @@ class AppointmentInput(BaseModel):
 
 @router.patch("/crm/leads/{lead_id}/appointment")
 async def update_lead_appointment(lead_id: str, data: AppointmentInput, user: User = Depends(get_current_user)):
-    """Add or edit appointment on a lead"""
+    """Add or edit appointment on a lead.
+
+    Dec 10 2026 — a reschedule used to change only the copy it was made on:
+    Pre-Sales moved the date and Sales kept seeing the old one (and the
+    Pre-Sales card, which reads the flat appointment_date, did too). Now the
+    Pre-Sales lead and its Sales copy are written together, the old slot is
+    kept in appointment_history, and the other side's owner is told.
+    """
     lead = await db.leads.find_one({"lead_id": lead_id}, {"_id": 0})
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
-    
+
+    now = datetime.now(timezone.utc)
     appointment = {
         "appointment_date": data.appointment_date,
         "appointment_time": data.appointment_time,
         "appointment_type": data.appointment_type,
         "booked_by": user.user_id,
-        "booked_at": datetime.now(timezone.utc).isoformat()
+        "booked_at": now.isoformat()
     }
-    
-    await db.leads.update_one({"lead_id": lead_id}, {"$set": {"appointment": appointment, "updated_at": datetime.now(timezone.utc)}})
-    
-    return {"message": "Appointment updated", "appointment": appointment}
+
+    # The paired lead on the other board, if any.
+    linked = None
+    if lead.get("stage_type") == "pre_sales":
+        if lead.get("transferred_to_lead_id"):
+            linked = await db.leads.find_one({"lead_id": lead["transferred_to_lead_id"]}, {"_id": 0})
+        if not linked:
+            linked = await db.leads.find_one(
+                {"stage_type": "sales", "transferred_from_lead_id": lead_id}, {"_id": 0}
+            )
+    elif lead.get("transferred_from_lead_id"):
+        linked = await db.leads.find_one({"lead_id": lead["transferred_from_lead_id"]}, {"_id": 0})
+
+    prev = lead.get("appointment") or (
+        {"appointment_date": lead.get("appointment_date"), "appointment_time": lead.get("appointment_time")}
+        if lead.get("appointment_date") else None
+    )
+    rescheduled = bool(prev) and (
+        prev.get("appointment_date") != data.appointment_date
+        or prev.get("appointment_time") != data.appointment_time
+    )
+
+    update = {
+        "$set": {
+            "appointment": appointment,
+            "appointment_date": data.appointment_date,
+            "appointment_time": data.appointment_time,
+            "updated_at": now,
+        }
+    }
+    if prev:
+        update["$push"] = {"appointment_history": {
+            **prev, "replaced_at": now.isoformat(),
+            "replaced_by": user.user_id, "replaced_by_name": user.name,
+        }}
+
+    target_ids = [lead_id] + ([linked["lead_id"]] if linked else [])
+    await db.leads.update_many({"lead_id": {"$in": target_ids}}, update)
+
+    if rescheduled and linked and linked.get("assigned_to") and linked["assigned_to"] != user.user_id:
+        try:
+            await create_notification(
+                linked["assigned_to"],
+                f"Appointment for '{lead.get('name', '')}' rescheduled by {user.name}: "
+                f"{prev.get('appointment_date') or '?'} {prev.get('appointment_time') or ''} → "
+                f"{data.appointment_date} {data.appointment_time}",
+            )
+        except Exception:
+            pass
+
+    return {
+        "message": "Appointment rescheduled" if rescheduled else "Appointment updated",
+        "appointment": appointment,
+        "synced_lead_id": linked["lead_id"] if linked else None,
+    }
 
 
 

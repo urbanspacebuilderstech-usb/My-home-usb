@@ -1768,6 +1768,14 @@ async def get_file(file_id: str, request: Request):
 
 @router.get("/notifications")
 async def get_notifications(user: User = Depends(get_current_user)):
+    # Dec 10 2026 — announce newly assigned Pre-Sales leads (see
+    # routes.crm.notify_new_assigned_leads) before reading the list.
+    if user.role in ("pre_sales", "sales_head", "cre", "super_admin"):
+        try:
+            from routes.crm import notify_new_assigned_leads
+            await notify_new_assigned_leads(user.user_id)
+        except Exception:
+            pass
     notifs = await db.notifications.find({"user_id": user.user_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
     for n in notifs:
         if isinstance(n.get("created_at"), str):

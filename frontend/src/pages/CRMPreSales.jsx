@@ -17,7 +17,7 @@ import {
   Users, LogOut, Plus, Search, Upload, Phone, PhoneOff, Mail, MapPin, Calendar, Building2, 
   ArrowRight, RefreshCw, RotateCw, GripVertical, Eye, Clock, User, MessageSquare,
   FileText, History, Send, X, Settings, ChevronDown, Trash2, Edit2,
-  LayoutGrid, List, MoreVertical, Bell, CheckCircle, ArrowUpDown, Loader2, ArrowRightLeft
+  LayoutGrid, List, MoreVertical, Bell, CheckCircle, ArrowUpDown, Loader2, ArrowRightLeft, Sparkles
 } from 'lucide-react';
 import { AppHeader } from '../components/AppHeader';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
@@ -404,6 +404,15 @@ const TransferLeadDialog = forwardRef(function TransferLeadDialog({ onTransferre
     </Dialog>
   );
 });
+
+// Dec 10 2026 — marks a lead newly assigned to me, until I open it.
+function NewLeadBadge() {
+  return (
+    <span className="inline-flex items-center gap-0.5 rounded-full bg-red-500 px-1.5 py-0 text-[9px] font-bold leading-4 text-white flex-shrink-0 animate-pulse" title="New lead — not opened yet" data-testid="new-lead-badge">
+      <Sparkles className="h-2.5 w-2.5" />NEW
+    </span>
+  );
+}
 
 export default function CRMPreSales() {
   const [user, setUser] = useState(null);
@@ -810,7 +819,33 @@ export default function CRMPreSales() {
   };
 
   // ============ LEAD DETAILS & REMARKS ============
+  // Dec 10 2026 — NEW badge: a lead assigned to me that I haven't opened
+  // yet (set by the backend's new-lead notifier / a reassign).
+  const isNewForMe = (lead) => !!lead?.is_new_for_assignee && !!user?.user_id && lead.assigned_to === user.user_id;
+
+  // The header raises this when a new-lead notification arrives, so the
+  // card appears now rather than on the next 15s refresh.
+  useEffect(() => {
+    const onNewLeads = () => fetchData(false);
+    window.addEventListener('erp:new-leads', onNewLeads);
+    return () => window.removeEventListener('erp:new-leads', onNewLeads);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const openLeadDetail = async (lead) => {
+    if (isNewForMe(lead)) {
+      setLeads(prev => prev.map(l => (l.lead_id === lead.lead_id ? { ...l, is_new_for_assignee: false } : l)));
+      axios.post(`${API}/crm/leads/${lead.lead_id}/seen`).catch(() => {});
+    }
+    // A deep link (?lead=<id>, e.g. from a new-lead notification) brings
+    // only the id: load the full lead so the dialog isn't blank.
+    if (!lead.name) {
+      try {
+        const r = await axios.get(`${API}/crm/leads/${lead.lead_id}`);
+        lead = r.data;
+        axios.post(`${API}/crm/leads/${lead.lead_id}/seen`).catch(() => {});
+      } catch { /* fall through with the id only */ }
+    }
     setSelectedLead(lead);
     setLeadSummary(lead.summary || '');
     setDetailTab('overview');
@@ -1336,7 +1371,7 @@ export default function CRMPreSales() {
                           {lead.name?.charAt(0)?.toUpperCase()}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <p className="font-medium text-gray-900 text-sm truncate">{lead.name}</p>
+                          <p className="font-medium text-gray-900 text-sm truncate flex items-center gap-1.5"><span className="truncate">{lead.name}</span>{isNewForMe(lead) && <NewLeadBadge />}</p>
                           {/* Date sits right under the name; source and assignee
                               stay off the phone card. */}
                           <div className="flex items-center gap-1 mt-0.5 text-[11px] text-gray-500 min-w-0">
@@ -1471,6 +1506,7 @@ export default function CRMPreSales() {
                               {(lead.tags || []).includes('client_office_visit') && (
                                 <Badge className="bg-emerald-500 text-white border-0 text-[9px] px-1 py-0 h-4" title="Client booked an office visit">★ Client Visit</Badge>
                               )}
+                              {isNewForMe(lead) && <NewLeadBadge />}
                             </p>
                             {lead.city && <p className="text-[10px] text-gray-500 truncate">{lead.city}</p>}
                           </div>
@@ -1644,7 +1680,7 @@ export default function CRMPreSales() {
                           </Badge>
                         </div>
                         
-                        <h4 className="font-semibold text-gray-900 mb-1">{lead.name}</h4>
+                        <h4 className="font-semibold text-gray-900 mb-1 flex items-center gap-1.5">{lead.name}{isNewForMe(lead) && <NewLeadBadge />}</h4>
                         
                         <MaskedContact phone={lead.phone} email={lead.email} lost={isLeadLost(lead)} withIcons />
                         {isMobile && lead.phone && !isLeadLost(lead) && (

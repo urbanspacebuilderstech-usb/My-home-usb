@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Bell, LogOut, UserCircle, Moon, Sun, ArrowLeft } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import axios from 'axios';
+import { toast } from 'sonner';
 import { useTheme } from '../hooks/useTheme';
 import USBLookupBar from './USBLookupBar';
 import GreetingBar from './GreetingBar';
@@ -186,6 +187,29 @@ const roleLabel = (r) => (r ? (ROLE_LABEL_MAP[r] || r.replace(/_/g, ' ')) : '…
 // while the next page fetches it again.
 let lastUnreadCount = 0;
 
+// Dec 10 2026 — new-lead pop-up. The new_lead notifications already shown
+// (or present at sign-in) this session, so a page change doesn't repeat them.
+let knownNewLeadIds = null;
+const NOTIF_POLL_MS = 30000;
+
+function announceNewLeads(notifs, navigate) {
+  const newLeads = (notifs || []).filter(n => n.type === 'new_lead' && !n.read);
+  const first = knownNewLeadIds === null;
+  if (first) knownNewLeadIds = new Set();
+  const unseen = newLeads.filter(n => !knownNewLeadIds.has(n.notification_id));
+  unseen.forEach(n => knownNewLeadIds.add(n.notification_id));
+  if (!unseen.length) return;
+  // Pre-Sales board listens and refreshes, so the NEW card shows at once.
+  window.dispatchEvent(new CustomEvent('erp:new-leads'));
+  const open = (link) => ({ label: 'Open', onClick: () => navigate(link || '/crm-pre-sales') });
+  if (first || unseen.length > 3) {
+    toast.info(first ? `You have ${unseen.length} new lead${unseen.length > 1 ? 's' : ''}` : `${unseen.length} new leads assigned to you`,
+      { action: open('/crm-pre-sales'), duration: 8000 });
+    return;
+  }
+  unseen.forEach(n => toast.info(n.message || 'New lead assigned', { action: open(n.link), duration: 8000 }));
+}
+
 export function AppHeader({ user, unreadNotifs, customNav, activeCustomNav, onCustomNavChange, headerActions, hideNav = false, subNavOnPhone = true, hideGreeting = false, backTo = null, greetingClass = 'max-w-7xl mx-auto px-4 sm:px-6' }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -203,13 +227,20 @@ export function AppHeader({ user, unreadNotifs, customNav, activeCustomNav, onCu
     try { embedded = window.self !== window.top || new URLSearchParams(window.location.search).get('embedded') === '1'; } catch { embedded = true; }
     if (embedded) return undefined;
     let cancelled = false;
-    axios.get(`${API}/notifications`)
+    // Dec 10 2026 — was fetched once per page load, so a lead assigned while
+    // Pre-Sales sat on one page never showed. Poll, and pop up new leads.
+    const load = () => axios.get(`${API}/notifications`)
       .then(r => {
+        if (cancelled) return;
         lastUnreadCount = (r.data || []).filter(n => !n.read).length;
-        if (!cancelled) setOwnUnread(lastUnreadCount);
+        setOwnUnread(lastUnreadCount);
+        announceNewLeads(r.data, navigate);
       })
       .catch(() => {});
-    return () => { cancelled = true; };
+    load();
+    const timer = setInterval(() => { if (!document.hidden) load(); }, NOTIF_POLL_MS);
+    return () => { cancelled = true; clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [countsOwnUnread, user?.user_id]);
   const unreadCount = countsOwnUnread ? ownUnread : unreadNotifs;
 

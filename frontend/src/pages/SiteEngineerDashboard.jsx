@@ -60,6 +60,7 @@ import { StatusPill, pillState } from '../components/StatusPill';
 import { CorrectionDialog } from '../components/CorrectionDialog';
 import SrSERequestsTab from '../components/SrSERequestsTab';
 import PhotoLightbox from '../components/PhotoLightbox';
+import { SiteVisitReportDialog, SiteVisitReportView } from '../components/SiteVisitReport';
 
 import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
 import L from 'leaflet';
@@ -1296,7 +1297,7 @@ export default function SiteEngineerDashboard() {
             exact complement — and keep it for lg+ screens, which have no
             bottom nav at all. */}
         <Tabs value={activeTab} onValueChange={setActiveTab} className="mb-4">
-          <TabsList className={`hidden lg:grid ${user?.role === 'sr_site_engineer' || user?.role === 'super_admin' ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} w-full h-auto bg-gray-100 p-1 rounded-lg`} data-testid="se-dashboard-tabs">
+          <TabsList className={`hidden lg:grid ${user?.role === 'sr_site_engineer' || user?.role === 'super_admin' ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} w-full h-auto bg-gray-100 p-1 rounded-lg`} data-testid="se-dashboard-tabs">
             <TabsTrigger
               value="projects"
               className="gap-2 text-base sm:text-lg font-semibold py-3 data-[state=active]:bg-white data-[state=active]:text-amber-700 data-[state=active]:shadow"
@@ -1338,6 +1339,14 @@ export default function SiteEngineerDashboard() {
               data-testid="tab-attendance"
             >
               <Clock className="h-5 w-5" /> Attendance
+            </TabsTrigger>
+            {/* Dec 10 2026 — the Site Visits tab had content but no trigger. */}
+            <TabsTrigger
+              value="sitevisits"
+              className="gap-2 text-base sm:text-lg font-semibold py-3 data-[state=active]:bg-white data-[state=active]:text-sky-700 data-[state=active]:shadow"
+              data-testid="tab-sitevisits"
+            >
+              <MapPin className="h-5 w-5" /> Site Visits
             </TabsTrigger>
           </TabsList>
 
@@ -3745,6 +3754,9 @@ function SiteVisitsSection({ user }) {
   const [assignDialog, setAssignDialog] = useState(false);
   const [selectedVisit, setSelectedVisit] = useState(null);
   const [selectedJrId, setSelectedJrId] = useState('');
+  // Dec 10 2026 — photos / measurements form: { visit, complete }
+  const [reportFor, setReportFor] = useState(null);
+  const [openReportId, setOpenReportId] = useState(null);
 
   useEffect(() => { fetchVisits(); fetchJrEngineers(); }, []);
 
@@ -3752,7 +3764,11 @@ function SiteVisitsSection({ user }) {
     try {
       setLoading(true);
       const res = await axios.get(`${API}/crm/my-site-visits`);
-      setVisits(res.data || []);
+      // Dec 10 2026 — the endpoint returns {today, upcoming, past}; this
+      // expected an array, so the tab crashed on `.filter` for anyone with
+      // a visit. Flatten it, upcoming-first.
+      const d = res.data || {};
+      setVisits(Array.isArray(d) ? d : [...(d.today || []), ...(d.upcoming || []), ...(d.past || [])]);
     } catch (e) { console.error(e); } finally { setLoading(false); }
   };
 
@@ -3773,14 +3789,9 @@ function SiteVisitsSection({ user }) {
     } catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
   };
 
-  const handleMarkDone = async (leadId) => {
-    if (!confirm('Mark this site visit as done?')) return;
-    try {
-      await axios.post(`${API}/crm/leads/${leadId}/complete-site-visit`);
-      toast.success('Visit marked as done');
-      fetchVisits();
-    } catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
-  };
+  // Mark Done now opens the photos / measurements form, which saves the
+  // report and then completes the visit.
+  const handleMarkDone = (visit) => setReportFor({ visit, complete: true });
 
   const isSr = user?.role === 'sr_site_engineer' || user?.role === 'super_admin';
   const pendingVisits = visits.filter(v => v.visit_status !== 'completed');
@@ -3835,8 +3846,8 @@ function SiteVisitsSection({ user }) {
                             </Button>
                           )}
                           {/* Jr. Engineer: Mark Done button */}
-                          {(v.assigned_to_me_as === 'jr' || (!v.jr_engineer_id && v.assigned_to_me_as === 'sr')) && (
-                            <Button size="sm" className="bg-green-600 hover:bg-green-700" onClick={() => handleMarkDone(v.lead_id)} data-testid={`mark-done-${v.lead_id}`}>
+                          {(v.assigned_to_me_as === 'jr' || v.assigned_to_me_as === 'se' || (!v.jr_engineer_id && v.assigned_to_me_as === 'sr')) && (
+                            <Button size="sm" className="bg-green-600 hover:bg-green-700" onClick={() => handleMarkDone(v)} data-testid={`mark-done-${v.lead_id}`}>
                               <CheckCircle className="h-4 w-4 mr-1" /> Mark Done
                             </Button>
                           )}
@@ -3854,16 +3865,30 @@ function SiteVisitsSection({ user }) {
               <h3 className="text-sm font-semibold text-gray-600 mb-2 flex items-center gap-2"><CheckCircle className="h-4 w-4 text-green-500" /> Completed ({completedVisits.length})</h3>
               <div className="space-y-2">
                 {completedVisits.map(v => (
-                  <Card key={v.lead_id} className="border-l-4 border-l-green-500 opacity-70" data-testid={`done-card-${v.lead_id}`}>
-                    <CardContent className="p-3 flex items-center justify-between">
-                      <div>
-                        <p className="font-medium text-gray-700">{v.client_name}</p>
-                        <div className="flex gap-2 text-xs text-gray-500">
-                          <span>{v.visit_type === 'client_land' ? 'Client Land' : 'Our Project'}</span>
-                          {v.jr_engineer_name && <span>| Jr: {v.jr_engineer_name}</span>}
+                  <Card key={v.lead_id} className="border-l-4 border-l-green-500" data-testid={`done-card-${v.lead_id}`}>
+                    <CardContent className="p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <p className="font-medium text-gray-700">{v.client_name}</p>
+                          <div className="flex gap-2 text-xs text-gray-500">
+                            <span>{v.visit_type === 'client_land' ? 'Client Land' : 'Our Project'}</span>
+                            {v.jr_engineer_name && <span>| Jr: {v.jr_engineer_name}</span>}
+                            {v.report?.photos?.length > 0 && <span>| {v.report.photos.length} photo(s)</span>}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setOpenReportId(openReportId === v.lead_id ? null : v.lead_id)} data-testid={`view-report-${v.lead_id}`}>
+                            {openReportId === v.lead_id ? 'Hide' : 'Report'}
+                          </Button>
+                          {v.assigned_to_me_as !== 'other' && (
+                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => setReportFor({ visit: v, complete: false })} data-testid={`edit-report-${v.lead_id}`}>
+                              Edit
+                            </Button>
+                          )}
+                          <Badge className="bg-green-100 text-green-700">Done</Badge>
                         </div>
                       </div>
-                      <Badge className="bg-green-100 text-green-700">Done</Badge>
+                      {openReportId === v.lead_id && <SiteVisitReportView report={v.report} />}
                     </CardContent>
                   </Card>
                 ))}
@@ -3872,6 +3897,14 @@ function SiteVisitsSection({ user }) {
           )}
         </>
       )}
+
+      <SiteVisitReportDialog
+        open={!!reportFor}
+        onOpenChange={(o) => { if (!o) setReportFor(null); }}
+        visit={reportFor?.visit}
+        completeOnSave={!!reportFor?.complete}
+        onSaved={fetchVisits}
+      />
 
       {/* Assign Jr. Engineer Dialog */}
       <Dialog open={assignDialog} onOpenChange={setAssignDialog}>

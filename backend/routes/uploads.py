@@ -45,6 +45,12 @@ def _can_upload(user: User) -> bool:
         UserRole.SALES_HEAD,
         UserRole.PRE_SALES,
         UserRole.MARKETING_HEAD,
+        # Dec 10 2026 — site photos / measurement sketches from a Sales
+        # lead's site visit (PUT /crm/leads/{id}/site-visit-report).
+        UserRole.SITE_ENGINEER,
+        UserRole.SR_SITE_ENGINEER,
+        UserRole.PLANNING,
+        UserRole.PLANNING_PERSON,
     ]
 
 

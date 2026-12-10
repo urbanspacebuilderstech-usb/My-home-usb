@@ -297,7 +297,14 @@ const PLANNING_PERSON_MORE = [
   { label: 'Profile', icon: User, path: '/profile' },
 ];
 
+// Dec 10 2026 — Sales lead site visits (photos + measurements) had a tab on
+// the dashboard but no way to reach it, on a phone or a desktop.
+const SITE_VISITS_MORE = [
+  { label: 'Site Visits', icon: ClipboardCheck, path: '/site-engineer?tab=sitevisits' },
+];
+
 const ROLE_MORE = {
+  site_engineer: SITE_VISITS_MORE, sr_site_engineer: SITE_VISITS_MORE,
   accountant: ACCOUNTANT_MORE, client: CLIENT_MORE, procurement: ALERTS_PROFILE_MORE,
   planning_person: PLANNING_PERSON_MORE, general_manager: ALERTS_PROFILE_MORE,
   project_manager: ALERTS_PROFILE_MORE, quality_check: ALERTS_PROFILE_MORE,
