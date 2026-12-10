@@ -68,8 +68,10 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
         params: { work_order_id: item.work_order_id, stage_id: item.stage_id },
       });
       setCtx(res.data);
-      const sus = res.data?.suspense?.credit_to_apply || 0;
-      setUseSuspense(sus ? String(sus) : '0');
+      // Dec 10 2026 — Apply ₹ starts at 0: the accountant chooses how much
+      // suspense a bill uses. Pre-filling the most each bill could take
+      // offered Rafikul's whole ₹26,110 on RAB-09, RAB-19 and RAB-20 at once.
+      setUseSuspense('0');
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to load bill detail');
     } finally { setLoading(false); }
