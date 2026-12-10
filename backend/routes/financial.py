@@ -8409,6 +8409,48 @@ def bounced_leg_amount(expense: Dict[str, Any], cheque_id: str, cheque_amount: f
     return round(min(float(cheque_amount or 0) or exp_amount, exp_amount), 2)
 
 
+def labour_bounce_reopen_split(bill_before: float, bounced: float, row_amount: float,
+                               row_has_legs: bool, other_paid: float) -> Dict[str, float]:
+    """Pure: after a cheque bounce, how much of a labour RAB is owed again.
+
+    Dec 10 2026 — only money that really paid the bill stays settled: this
+    row's own non-cheque legs and other live cashbook rows (plus suspense
+    still counted through them). The rule used to be bill − bounced leg,
+    which treated the rest as paid whatever paid it: RAB-19 (Rafikul, Mr
+    Manimaran, ₹25,000) had a single ₹2,000 row on cheque #000041 and came
+    back as ₹2,000 due with ₹23,000 that nothing had paid.
+    """
+    bill_before = max(0.0, float(bill_before or 0))
+    bounced = max(0.0, float(bounced or 0))
+    own_legs = max(0.0, float(row_amount or 0) - bounced) if row_has_legs else 0.0
+    settled = min(max(0.0, bill_before - bounced), own_legs + max(0.0, float(other_paid or 0)))
+    return {"reopen": round(max(bounced, bill_before - settled), 2), "settled": round(settled, 2)}
+
+
+async def _labour_rab_other_paid(req_id: str, exclude_expense_id: Optional[str]) -> Dict[str, Any]:
+    """Money other than `exclude_expense_id` that still pays RAB `req_id`:
+    its live cashbook rows, plus suspense applied to it — which only counts
+    while the RAB has a live row (see _get_contractor_suspense_balance)."""
+    rows = await db.recorded_expenses.find(
+        {"$or": [{"request_id": req_id}, {"linked_request_ids": req_id}]},
+        {"_id": 0, "expense_id": 1, "amount": 1, "status": 1, "is_deleted": 1,
+         "pulled_back_from_cashbook": 1}).to_list(200)
+    live = [r for r in rows
+            if r.get("expense_id") != exclude_expense_id
+            and (r.get("status") or "").lower() not in _PART_ROW_NOT_LIVE
+            and not r.get("is_deleted") and not r.get("pulled_back_from_cashbook")]
+    rows_total = round(sum(float(r.get("amount") or 0) for r in live), 2)
+    suspense = 0.0
+    if live:
+        async for s in db.contractor_suspense_ledger.find(
+                {"reference_id": req_id, "source_type": "release"},
+                {"_id": 0, "amount": 1, "type": 1, "movement": 1}):
+            if (s.get("type") or s.get("movement") or "").lower() == "debit":
+                suspense += float(s.get("amount") or 0)
+    return {"rows": [r.get("expense_id") for r in live], "rows_total": rows_total,
+            "suspense": round(suspense, 2), "total": round(rows_total + suspense, 2)}
+
+
 async def reopen_labour_rab_after_bounce(rec_exp: Dict[str, Any], cheque: Dict[str, Any],
                                          reason: str, now: str) -> Optional[Dict[str, Any]]:
     """Return a bounced labour RAB to the Accountant queue for the bounced
@@ -8471,21 +8513,34 @@ async def reopen_labour_rab_after_bounce(rec_exp: Dict[str, Any], cheque: Dict[s
     if not target_pr:
         return None
     prior_approved = float(target_pr.get("approved_amount") or target_pr.get("amount") or 0)
+    # Dec 10 2026 — owed again = everything real money does not still pay
+    # (see labour_bounce_reopen_split), not just the bounced leg.
+    _legs = rec_exp.get("payment_entries") or rec_exp.get("payment_legs") or []
+    _other = await _labour_rab_other_paid(req_id, rec_exp.get("expense_id"))
+    _split = labour_bounce_reopen_split(prior_approved, amount, float(rec_exp.get("amount") or 0),
+                                        bool(_legs), _other["total"])
+    reopen_amount, settled = _split["reopen"], _split["settled"]
     history = list(target_pr.get("bounce_history") or [])
     history.append({
         "cheque_id": cheque.get("cheque_id"), "cheque_number": cheque.get("cheque_number"),
         "amount": amount, "reason": reason, "bounced_at": now,
         "expense_id": rec_exp.get("expense_id"),
+        "reopened_amount": reopen_amount, "still_paid_by": _other["rows"],
     })
+    # The release added prior_approved to the WO's paid_amount and the next
+    # release adds what it pays again, so take off what is owed again —
+    # otherwise the bill is counted twice once it is re-released.
+    _paid_after = max(0.0, round(float(wo.get("paid_amount") or 0) - reopen_amount, 2))
     await db.project_work_orders.update_one(
         {"work_order_id": wo.get("work_order_id"),
          "stages.payment_requests.request_id": req_id},
         {"$set": {
+            "paid_amount": _paid_after,
             # Back into the Accountant queue (its "pending" filter).
             "stages.$[s].payment_requests.$[p].status": "planning_approved",
-            # Only the failed money is payable again.
-            "stages.$[s].payment_requests.$[p].reopened_amount": amount,
-            "stages.$[s].payment_requests.$[p].settled_before_bounce": round(max(0.0, prior_approved - amount), 2),
+            # Only money nothing else still pays is payable again.
+            "stages.$[s].payment_requests.$[p].reopened_amount": reopen_amount,
+            "stages.$[s].payment_requests.$[p].settled_before_bounce": settled,
             "stages.$[s].payment_requests.$[p].bounce_history": history,
             "stages.$[s].payment_requests.$[p].reopened_after_bounce_at": now,
             # It is no longer released, so it must not read as released.
@@ -8497,8 +8552,8 @@ async def reopen_labour_rab_after_bounce(rec_exp: Dict[str, Any], cheque: Dict[s
         array_filters=[{"s.payment_requests.request_id": req_id}, {"p.request_id": req_id}],
     )
     return {"request_id": req_id, "rab_number": target_pr.get("rab_number"),
-            "reopened_amount": amount,
-            "settled_before_bounce": round(max(0.0, prior_approved - amount), 2)}
+            "reopened_amount": reopen_amount, "bounced_amount": amount,
+            "settled_before_bounce": settled}
 
 
 # Oct 20 2026 - stamped by pay_approval when a bill is PART-paid, and read by
@@ -11890,6 +11945,134 @@ async def rab23_full_bill_restore_apply(expect_paid_amount: float, user: User = 
     result = {"wo_updated": res.modified_count, "paid_amount_after": wo["paid_amount"],
               "reverted": p["plan"]["request_ids"]}
     await create_audit_log(user.user_id, "rab23_full_bill_restore", "work_order", _RAB23["work_order_id"], result)
+    return {"write_performed": bool(res.modified_count), **result}
+
+
+# ── Dec 10 2026 — labour RABs reopened short after a cheque bounce ──
+# Before labour_bounce_reopen_split, a bounce reopened only the bounced leg and
+# called the rest of the bill paid, and left the whole bill in the WO's
+# paid_amount. RAB-19 (Rafikul, Mr Manimaran): a ₹25,000 bill whose only
+# payment was a ₹2,000 row on cheque #000041 (the cheque's other ₹98,000 went
+# to RAB-09 / RAB-20 through suspense). It came back as ₹2,000 due.
+_BOUNCE_REFIX_MARKER = "bounce_refix_applied"
+
+
+async def _plan_labour_bounce_refix(request_id: str) -> Dict[str, Any]:
+    from routes.projects import rab_payable_amount, rab_partial_paid
+    wo = await db.project_work_orders.find_one({"stages.payment_requests.request_id": request_id}, {"_id": 0})
+    if not wo:
+        return {"problems": [f"RAB {request_id} not found"]}
+    stage = pr = None
+    for st in wo.get("stages") or []:
+        for p in st.get("payment_requests") or []:
+            if p.get("request_id") == request_id:
+                stage, pr = st, p
+    problems = []
+    if pr.get("status") != "planning_approved":
+        problems.append(f"status is '{pr.get('status')}', expected planning_approved (pending release)")
+    if not pr.get("bounce_history"):
+        problems.append("not reopened by a cheque bounce")
+    if pr.get(_BOUNCE_REFIX_MARKER):
+        problems.append("already repaired")
+    if rab_partial_paid(pr) > 0.5:
+        problems.append("part-paid since it reopened; not handled here")
+    bill = float(pr.get("amount") or 0)
+    current_due = rab_payable_amount(pr)
+    other = await _labour_rab_other_paid(request_id, None)
+    correct_due = round(max(0.0, bill - other["total"]), 2)
+    if correct_due <= current_due + 0.5:
+        problems.append(f"due {current_due:,.2f} is already right (live payments {other['total']:,.2f})")
+    # The pre-fix bounce left the released bill in paid_amount and set
+    # approved_amount to 0; re-release + delete cycles since then net to 0.
+    in_paid = round(float(pr.get("settled_before_bounce") or 0) + float(pr.get("reopened_amount") or 0), 2)
+    paid_before = float(wo.get("paid_amount") or 0)
+    req_ids = [p.get("request_id") for s in wo.get("stages") or [] for p in s.get("payment_requests") or []]
+    live_wo = await db.recorded_expenses.find(
+        {"$or": [{"request_id": {"$in": req_ids}}, {"linked_request_ids": {"$in": req_ids}}]},
+        {"_id": 0, "amount": 1, "status": 1, "is_deleted": 1, "pulled_back_from_cashbook": 1}).to_list(5000)
+    live_wo_total = round(sum(float(r.get("amount") or 0) for r in live_wo
+                              if (r.get("status") or "").lower() not in _PART_ROW_NOT_LIVE
+                              and not r.get("is_deleted") and not r.get("pulled_back_from_cashbook")), 2)
+    return {
+        "problems": problems,
+        "work_order_id": wo.get("work_order_id"), "stage_id": stage.get("stage_id"),
+        "rab": {"request_id": request_id, "rab_number": pr.get("rab_number"),
+                "contractor": wo.get("contractor_name"), "stage": stage.get("name"), "bill": bill,
+                "bounces": [[b.get("cheque_number"), b.get("amount"), (b.get("bounced_at") or "")[:10]]
+                            for b in pr.get("bounce_history") or []]},
+        "due": {"now": current_due, "after": correct_due},
+        "still_paid_by": other,
+        "wo_paid_amount": {"before": paid_before, "after": max(0.0, round(paid_before - in_paid, 2)),
+                           "reduction": in_paid,
+                           "live_cashbook_rows_for_this_wo": live_wo_total},
+    }
+
+
+@router.get("/admin/labour-bounce-refix-audit")
+async def labour_bounce_refix_audit(user: User = Depends(get_current_user)):
+    """READ-ONLY: every pending labour RAB reopened by a bounce whose due is
+    lower than what its live payments leave owed."""
+    if user.role not in [UserRole.SUPER_ADMIN, UserRole.ACCOUNTANT]:
+        raise HTTPException(status_code=403, detail="Access denied")
+    out = []
+    async for wo in db.project_work_orders.find(
+            {"stages.payment_requests.bounce_history.0": {"$exists": True}},
+            {"_id": 0, "stages.payment_requests.request_id": 1, "stages.payment_requests.status": 1,
+             "stages.payment_requests.bounce_history": 1}):
+        for st in wo.get("stages") or []:
+            for p in st.get("payment_requests") or []:
+                if p.get("status") == "planning_approved" and p.get("bounce_history"):
+                    plan = await _plan_labour_bounce_refix(p["request_id"])
+                    if not plan.get("problems"):
+                        out.append({k: plan[k] for k in ("rab", "due", "wo_paid_amount")})
+    return {"write_performed": False, "count": len(out), "short": out}
+
+
+@router.get("/admin/labour-bounce-refix-dryrun")
+async def labour_bounce_refix_dryrun(request_id: str, user: User = Depends(get_current_user)):
+    """READ-ONLY: what re-opening this bounced labour RAB for its full due would change."""
+    if user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Access denied")
+    return {"write_performed": False, **(await _plan_labour_bounce_refix(request_id))}
+
+
+@router.post("/admin/labour-bounce-refix-apply")
+async def labour_bounce_refix_apply(request_id: str, expect_due: float, expect_paid_amount: float,
+                                    user: User = Depends(get_current_user)):
+    """Apply the dry-run. expect_due = dry-run due.after and expect_paid_amount
+    = wo_paid_amount.before, so anything that moved in between is refused."""
+    if user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Access denied")
+    from routes.projects import stage_payment_rollups
+    p = await _plan_labour_bounce_refix(request_id)
+    if p.get("problems"):
+        raise HTTPException(status_code=409, detail="; ".join(p["problems"]))
+    if abs(p["due"]["after"] - expect_due) > 0.5:
+        raise HTTPException(status_code=409, detail=f"due would be {p['due']['after']}, expected {expect_due} — re-run the dry-run")
+    if abs(p["wo_paid_amount"]["before"] - expect_paid_amount) > 0.5:
+        raise HTTPException(status_code=409, detail=(
+            f"WO paid_amount is {p['wo_paid_amount']['before']}, expected {expect_paid_amount} — re-run the dry-run"))
+    wo = await db.project_work_orders.find_one({"work_order_id": p["work_order_id"]}, {"_id": 0})
+    now = datetime.now(timezone.utc).isoformat()
+    for st in wo.get("stages") or []:
+        for pr in st.get("payment_requests") or []:
+            if pr.get("request_id") == request_id:
+                pr[_BOUNCE_REFIX_MARKER] = {
+                    "applied_at": now, "applied_by": user.user_id,
+                    "reopened_amount_before": pr.get("reopened_amount"),
+                    "settled_before_bounce_before": pr.get("settled_before_bounce"),
+                    "paid_amount_before": p["wo_paid_amount"]["before"]}
+                pr["reopened_amount"] = p["due"]["after"]
+                pr["settled_before_bounce"] = round(p["rab"]["bill"] - p["due"]["after"], 2)
+        if st.get("stage_id") == p["stage_id"]:
+            st["amount_released"], st["amount_pending"] = stage_payment_rollups(st)
+    res = await db.project_work_orders.update_one(
+        {"work_order_id": p["work_order_id"], "paid_amount": wo.get("paid_amount")},
+        {"$set": {"stages": wo["stages"], "paid_amount": p["wo_paid_amount"]["after"], "updated_at": now}})
+    result = {"rab_number": p["rab"]["rab_number"], "due_before": p["due"]["now"], "due_after": p["due"]["after"],
+              "paid_amount_after": p["wo_paid_amount"]["after"], "wo_updated": res.modified_count}
+    await create_audit_log(user.user_id, "labour_bounce_refix", "work_order", p["work_order_id"],
+                           {"request_id": request_id, **result})
     return {"write_performed": bool(res.modified_count), **result}
 
 

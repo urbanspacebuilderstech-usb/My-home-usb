@@ -12516,6 +12516,11 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
 
     # Stage totals (part payments count as released — see stage_payment_rollups)
     released = stage_payment_rollups(target_stage)[0]
+    # Dec 10 2026 — a bill reopened after a bounce asks only for what is owed
+    # again (bill_amount); the part that stayed paid is released money too.
+    # Without it RAB-19 read Released So Far ₹0 and Balance After ₹23,478.
+    if rab_payable_amount(target_pr) < float(target_pr.get("amount") or 0) - 0.5:
+        released += max(0.0, float(target_pr.get("settled_before_bounce") or 0))
     pending_other = stage_payment_rollups({"payment_requests": [
         p for p in (target_stage.get("payment_requests") or []) if p.get("request_id") != request_id]})[1]
     stage_total = float(target_stage.get("amount", 0) or 0)
@@ -12552,6 +12557,9 @@ async def accountant_labour_rab_pay_context(request_id: str, work_order_id: str,
             "siblings": siblings,
             "amount": total_bill_amount,  # aggregated when multi-stage so dialog shows the right payable
             "primary_amount": bill_amount,
+            # Dec 10 2026 — the bill as raised, when it differs from what
+            # is owed now (reopened after a bounce).
+            "original_amount": float(target_pr.get("amount") or 0),
             # Nov 30 2026 — part payments. `amount` above is the balance
             # still to pay; these say what the whole bill was and what has
             # gone out so far.

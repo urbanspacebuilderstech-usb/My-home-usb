@@ -222,6 +222,10 @@ export default function LabourRABReleaseDialog({ item, onClose, onDone }) {
                 <div className="bg-white border rounded p-2">
                   <p className="text-[10px] text-gray-500 uppercase">Approved Amount</p>
                   <p className="text-base font-bold text-amber-700">{fmt(billTotal)}</p>
+                  {/* Dec 10 2026 — reopened after a bounce: say what the bill was. */}
+                  {!ctx.request.is_multi_stage_bill && (ctx.request.original_amount || 0) > billTotal + 0.5 && (
+                    <p className="text-[10px] text-gray-500" data-testid="rab-original-bill">due now · bill {fmt(ctx.request.original_amount)}</p>
+                  )}
                 </div>
                 <div className="bg-white border rounded p-2">
                   <p className="text-[10px] text-gray-500 uppercase">Stage Total</p>
