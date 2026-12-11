@@ -1877,6 +1877,49 @@ def apply_installment_reversal(wo: Dict[str, Any], rec_exp: Dict[str, Any], amou
     return summary
 
 
+async def _find_release_debit(contractor_id: str, amount: float, before_iso: str,
+                              request_ids: Optional[List[str]] = None, project_id: Optional[str] = None,
+                              expense_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The contractor-suspense 'release' debit a taken-back payment wrote:
+    the one naming the payment (newer releases stamp expense_id), else the
+    latest not-yet-retired debit of the same amount on its RAB (or, with no
+    RAB known, its project) dated no later than the take-back."""
+    if expense_id:
+        hit = await db.contractor_suspense_ledger.find_one(
+            {"contractor_id": contractor_id, "source_type": "release", "type": "debit",
+             "expense_id": expense_id, "reversed_by_delete": {"$exists": False}}, {"_id": 0})
+        if hit:
+            return hit
+    q: Dict[str, Any] = {"contractor_id": contractor_id, "source_type": "release", "type": "debit",
+                         "reversed_by_delete": {"$exists": False},
+                         "amount": {"$gte": amount - 0.5, "$lte": amount + 0.5}}
+    ids = [r for r in (request_ids or []) if r]
+    if ids:
+        q["reference_id"] = {"$in": ids}
+    elif project_id:
+        q["project_id"] = project_id
+    else:
+        return None
+    rows = await db.contractor_suspense_ledger.find(q, {"_id": 0}).to_list(50)
+    rows = [r for r in rows if str(r.get("date") or r.get("created_at") or "") <= before_iso]
+    rows.sort(key=lambda r: str(r.get("date") or r.get("created_at") or ""))
+    return rows[-1] if rows else None
+
+
+async def mark_release_debit_reversed(contractor_id: str, amount: float, expense_id: str, now_iso: str,
+                                      request_ids: Optional[List[str]] = None,
+                                      project_id: Optional[str] = None) -> Optional[str]:
+    """Retire the suspense debit of a labour payment that was taken back, so
+    it never counts again — not even after the RAB is released anew."""
+    hit = await _find_release_debit(contractor_id, amount, now_iso, request_ids, project_id, expense_id)
+    if not hit:
+        return None
+    await db.contractor_suspense_ledger.update_one(
+        {"ledger_id": hit["ledger_id"], "reversed_by_delete": {"$exists": False}},
+        {"$set": {"reversed_by_delete": {"expense_id": expense_id, "at": now_iso}}})
+    return hit["ledger_id"]
+
+
 @router.delete("/cashbook/expense/{expense_type}/{record_id}")
 async def delete_cashbook_expense(expense_type: str, record_id: str, user: User = Depends(get_current_user)):
     """Delete an expense from the cashbook view.
@@ -1999,6 +2042,15 @@ async def delete_cashbook_expense(expense_type: str, record_id: str, user: User 
                         "created_at": _now_iso,
                         "created_by": user.user_id,
                     })
+                    # Dec 11 2026 — and retire the release's own debit. The
+                    # credit above is skipped by every balance, which relied
+                    # on the debit's RAB having no live row; re-releasing the
+                    # RAB brought the debit back (Rafikul RAB-20: ₹26,110 →
+                    # −₹38,890 when it was released again).
+                    await mark_release_debit_reversed(
+                        contractor_id_h, suspense_amt, record_id, _now_iso,
+                        request_ids=[existing.get("request_id")] + list(existing.get("linked_request_ids") or []),
+                        project_id=existing.get("project_id"))
             except Exception as e:
                 import logging; logging.getLogger(__name__).warning(f"Suspense reversal skipped: {e}")
             await create_audit_log(
@@ -4320,7 +4372,7 @@ async def get_suspense_overview(user: User = Depends(get_current_user)):
         cid = row.get("contractor_id")
         cname = row.get("contractor_name") or "Unknown Contractor"
         st = (row.get("source_type") or "").lower()
-        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal"):
+        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal") or row.get("reversed_by_delete"):
             continue
         ref = row.get("reference_id")
         live_prs = live_prs_by_contractor.get(cid, set())
@@ -8443,7 +8495,7 @@ async def _labour_rab_other_paid(req_id: str, exclude_expense_id: Optional[str])
     suspense = 0.0
     if live:
         async for s in db.contractor_suspense_ledger.find(
-                {"reference_id": req_id, "source_type": "release"},
+                {"reference_id": req_id, "source_type": "release", "reversed_by_delete": {"$exists": False}},
                 {"_id": 0, "amount": 1, "type": 1, "movement": 1}):
             if (s.get("type") or s.get("movement") or "").lower() == "debit":
                 suspense += float(s.get("amount") or 0)
@@ -11946,6 +11998,96 @@ async def rab23_full_bill_restore_apply(expect_paid_amount: float, user: User = 
               "reverted": p["plan"]["request_ids"]}
     await create_audit_log(user.user_id, "rab23_full_bill_restore", "work_order", _RAB23["work_order_id"], result)
     return {"write_performed": bool(res.modified_count), **result}
+
+
+# ── Dec 11 2026 — retire suspense debits of labour payments taken back ──
+# Before mark_release_debit_reversed, deleting / sending back a labour payment
+# left its 'release' debit in place and added a credit every balance skips;
+# the debit stayed out of the balance only while its RAB had no live row.
+# Re-releasing the RAB revived it: Rafikul RAB-20's ₹65,000 debit of 25 Nov
+# took his suspense from ₹26,110 to −₹38,890 when RAB-20 was paid on 11 Dec.
+async def _plan_release_debit_retire() -> Dict[str, Any]:
+    reversals = await db.contractor_suspense_ledger.find(
+        {"source_type": "expense_delete_reversal"}, {"_id": 0}).to_list(5000)
+    reversals.sort(key=lambda r: str(r.get("date") or r.get("created_at") or ""))
+    live_prs: Dict[str, set] = {}
+    async for e in db.recorded_expenses.find(
+            {"category": "labour"},
+            {"_id": 0, "contractor_id": 1, "request_id": 1, "linked_request_ids": 1, "status": 1,
+             "is_deleted": 1}):
+        if (e.get("status") or "").lower() in _PART_ROW_NOT_LIVE or e.get("is_deleted") or not e.get("contractor_id"):
+            continue
+        s = live_prs.setdefault(e["contractor_id"], set())
+        if e.get("request_id"):
+            s.add(e["request_id"])
+        s.update(e.get("linked_request_ids") or [])
+    used, matches, unmatched = set(), [], []
+    for rv in reversals:
+        cid, amt = rv.get("contractor_id"), float(rv.get("amount") or 0)
+        when = str(rv.get("date") or rv.get("created_at") or "")
+        q = {"contractor_id": cid, "source_type": "release", "type": "debit",
+             "project_id": rv.get("project_id"),
+             "amount": {"$gte": amt - 0.5, "$lte": amt + 0.5}}
+        cands = [d for d in await db.contractor_suspense_ledger.find(q, {"_id": 0}).to_list(50)
+                 if d.get("ledger_id") not in used and str(d.get("date") or d.get("created_at") or "") <= when]
+        cands.sort(key=lambda d: str(d.get("date") or d.get("created_at") or ""))
+        if not cands:
+            unmatched.append({"reversal": rv.get("ledger_id"), "contractor": rv.get("contractor_name"),
+                              "amount": amt, "deleted_expense": rv.get("reference_id"), "at": when[:16]})
+            continue
+        d = cands[-1]
+        used.add(d.get("ledger_id"))
+        if d.get("reversed_by_delete"):
+            continue  # already retired
+        counted_now = d.get("reference_id") in live_prs.get(cid, set())
+        matches.append({"debit": d.get("ledger_id"), "contractor": d.get("contractor_name") or rv.get("contractor_name"),
+                        "contractor_id": cid, "amount": amt, "rab_request_id": d.get("reference_id"),
+                        "debit_at": str(d.get("date") or "")[:16], "deleted_expense": rv.get("reference_id"),
+                        "deleted_at": when[:16],
+                        "counted_in_balance_now": counted_now,
+                        "balance_change": amt if counted_now else 0.0})
+    by_contractor: Dict[str, Dict[str, Any]] = {}
+    for m in matches:
+        b = by_contractor.setdefault(m["contractor_id"], {"contractor": m["contractor"], "debits": 0, "balance_change": 0.0})
+        b["debits"] += 1
+        b["balance_change"] = round(b["balance_change"] + m["balance_change"], 2)
+    from routes.projects import _get_contractor_suspense_balance
+    for cid, b in by_contractor.items():
+        if b["balance_change"]:
+            now_bal = await _get_contractor_suspense_balance(cid)
+            b["balance_now"], b["balance_after"] = round(now_bal, 2), round(now_bal + b["balance_change"], 2)
+    return {"to_retire": matches, "count": len(matches),
+            "contractors_whose_balance_changes": {k: v for k, v in by_contractor.items() if v["balance_change"]},
+            "unmatched_reversals": unmatched}
+
+
+@router.get("/admin/labour-release-debit-retire-dryrun")
+async def labour_release_debit_retire_dryrun(user: User = Depends(get_current_user)):
+    """READ-ONLY: suspense debits of taken-back labour payments still live in
+    the ledger, and whose balance retiring them changes."""
+    if user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Access denied")
+    return {"write_performed": False, **(await _plan_release_debit_retire())}
+
+
+@router.post("/admin/labour-release-debit-retire-apply")
+async def labour_release_debit_retire_apply(expect_count: int, user: User = Depends(get_current_user)):
+    """Retire every debit the dry-run lists. expect_count = dry-run count."""
+    if user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Access denied")
+    p = await _plan_release_debit_retire()
+    if p["count"] != expect_count:
+        raise HTTPException(status_code=409, detail=f"{p['count']} debits to retire, expected {expect_count} — re-run the dry-run")
+    now = datetime.now(timezone.utc).isoformat()
+    done = 0
+    for m in p["to_retire"]:
+        r = await db.contractor_suspense_ledger.update_one(
+            {"ledger_id": m["debit"], "reversed_by_delete": {"$exists": False}},
+            {"$set": {"reversed_by_delete": {"expense_id": m["deleted_expense"], "at": now, "by_repair": True}}})
+        done += r.modified_count
+    result = {"retired": done, "contractors_whose_balance_changes": p["contractors_whose_balance_changes"]}
+    await create_audit_log(user.user_id, "labour_release_debit_retire", "contractor_suspense_ledger", None, result)
+    return {"write_performed": bool(done), **result}
 
 
 # ── Dec 10 2026 — labour RABs reopened short after a cheque bounce ──
@@ -18151,7 +18293,7 @@ async def labour_suspense_mode_audit(user: User = Depends(get_current_user)):
     by_mode: Dict[str, Dict[str, float]] = {}
     for row in ledger_rows:
         st = (row.get("source_type") or "").lower()
-        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal"):
+        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal") or row.get("reversed_by_delete"):
             continue
         cid = row.get("contractor_id")
         ref = row.get("reference_id")
@@ -19746,7 +19888,7 @@ def _r162788_totals(rows: List[Dict[str, Any]], live_prs: set) -> Dict[str, Any]
     tiles: Dict[str, float] = {}
     for r in rows:
         st = (r.get("source_type") or "").lower()
-        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal"):
+        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal") or r.get("reversed_by_delete"):
             continue
         if not r.get("reference_id") or r["reference_id"] not in live_prs:
             continue

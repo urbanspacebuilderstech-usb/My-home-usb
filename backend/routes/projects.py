@@ -11774,11 +11774,12 @@ async def _get_contractor_suspense_balance(contractor_id: str) -> float:
     total = 0.0
     async for row in db.contractor_suspense_ledger.find(
         {"contractor_id": contractor_id},
-        {"_id": 0, "amount": 1, "type": 1, "movement": 1, "source_type": 1, "reference_id": 1},
+        {"_id": 0, "amount": 1, "type": 1, "movement": 1, "source_type": 1, "reference_id": 1,
+         "reversed_by_delete": 1},
     ):
         st = (row.get("source_type") or "").lower()
         # Skip pure compensation rows — they only exist to offset deleted debits.
-        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal"):
+        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal") or row.get("reversed_by_delete"):
             continue
         ref = row.get("reference_id")
         if not ref or ref not in live_pr_ids:
@@ -13072,6 +13073,9 @@ async def accountant_release_labour_payment(request_id: str, data: dict, user: U
             "type": "debit",
             "source_type": "release",
             "reference_id": request_id,
+            # Dec 11 2026 — the payment this debit belongs to, so taking the
+            # payment back retires exactly this debit (mark_release_debit_reversed).
+            "expense_id": expense_id,
             "date": now,
             "notes": f"Suspense applied to {target_stage.get('name', '')} payment",
             "created_by": user.user_id,
@@ -13540,7 +13544,7 @@ async def labour_contractor_payment_summary(
         db.contractor_suspense_ledger.find(
             {},
             {"_id": 0, "contractor_id": 1, "contractor_name": 1, "amount": 1, "type": 1, "movement": 1,
-             "source_type": 1, "reference_id": 1, "date": 1, "created_at": 1},
+             "source_type": 1, "reference_id": 1, "date": 1, "created_at": 1, "reversed_by_delete": 1},
         ).to_list(20000),
     )
     for rx in labour_expenses:
@@ -13590,7 +13594,7 @@ async def labour_contractor_payment_summary(
         if not cid:
             continue
         st = (row.get("source_type") or "").lower()
-        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal"):
+        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal") or row.get("reversed_by_delete"):
             continue
         ref = row.get("reference_id")
         if not ref or ref not in live_prs_by_contractor.get(cid, ()):
@@ -13765,7 +13769,7 @@ async def labour_contractor_payment_ledger(contractor_id: str, user: User = Depe
             continue
         # Feb 28 2026 — only show entries backed by a live recorded_expense.
         st = (se.get("source_type") or "").lower()
-        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal"):
+        if st.startswith("expense_delete_reversal") or st.startswith("susp_heal") or se.get("reversed_by_delete"):
             continue
         ref = se.get("reference_id")
         if not ref or ref not in _CTR_LIVE_PRS:
