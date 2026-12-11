@@ -1889,7 +1889,7 @@ async def _find_release_debit(contractor_id: str, amount: float, before_iso: str
             {"contractor_id": contractor_id, "source_type": "release", "type": "debit",
              "expense_id": expense_id, "reversed_by_delete": {"$exists": False}}, {"_id": 0})
         if hit:
-            return hit
+            return None if await _bounce_voided_debit_ids([hit.get("ledger_id")]) else hit
     q: Dict[str, Any] = {"contractor_id": contractor_id, "source_type": "release", "type": "debit",
                          "reversed_by_delete": {"$exists": False},
                          "amount": {"$gte": amount - 0.5, "$lte": amount + 0.5}}
@@ -1903,7 +1903,23 @@ async def _find_release_debit(contractor_id: str, amount: float, before_iso: str
     rows = await db.contractor_suspense_ledger.find(q, {"_id": 0}).to_list(50)
     rows = [r for r in rows if str(r.get("date") or r.get("created_at") or "") <= before_iso]
     rows.sort(key=lambda r: str(r.get("date") or r.get("created_at") or ""))
-    return rows[-1] if rows else None
+    if not rows:
+        return None
+    # A debit a cheque bounce already voided (its credit names it in
+    # reversed_ledger_id) is settled — retiring it too would count twice.
+    if await _bounce_voided_debit_ids([rows[-1].get("ledger_id")]):
+        return None
+    return rows[-1]
+
+
+async def _bounce_voided_debit_ids(ledger_ids: List[str]) -> set:
+    ids = [i for i in ledger_ids if i]
+    if not ids:
+        return set()
+    rows = await db.contractor_suspense_ledger.find(
+        {"type": "credit", "reversed_ledger_id": {"$in": ids}},
+        {"_id": 0, "reversed_ledger_id": 1}).to_list(len(ids) * 4)
+    return {r["reversed_ledger_id"] for r in rows}
 
 
 async def mark_release_debit_reversed(contractor_id: str, amount: float, expense_id: str, now_iso: str,
@@ -12039,6 +12055,8 @@ async def _plan_release_debit_retire() -> Dict[str, Any]:
         used.add(d.get("ledger_id"))
         if d.get("reversed_by_delete"):
             continue  # already retired
+        if await _bounce_voided_debit_ids([d.get("ledger_id")]):
+            continue  # a cheque-bounce credit already gave it back
         counted_now = d.get("reference_id") in live_prs.get(cid, set())
         matches.append({"debit": d.get("ledger_id"), "contractor": d.get("contractor_name") or rv.get("contractor_name"),
                         "contractor_id": cid, "amount": amt, "rab_request_id": d.get("reference_id"),
