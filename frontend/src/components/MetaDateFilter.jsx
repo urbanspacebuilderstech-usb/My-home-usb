@@ -14,7 +14,12 @@ const PRESETS = [
   { key: 'custom',     label: 'Custom range' },
 ];
 
-function isoDay(d) { return d.toISOString().slice(0, 10); }
+// Dec 15 2026 - the LOCAL day. toISOString() is UTC, and local midnight in
+// India is still the previous day there, so "Today" filtered for yesterday.
+function isoDay(d) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 
 export function rangeForPreset(key) {
   const now = new Date();
@@ -60,6 +65,10 @@ export default function MetaDateFilter({ value, onChange, defaultPreset = 'last_
 
   useEffect(() => {
     function onDocClick(e) {
+      // Dec 15 2026 - the custom range calendar is portalled to <body>, so a
+      // press on its arrows, month / year lists or days is "outside" this box
+      // and used to close the panel (and the calendar) before the click landed.
+      if (e.target.closest?.('[data-radix-popper-content-wrapper]')) return;
       if (ref.current && !ref.current.contains(e.target)) setOpen(false);
     }
     if (open) document.addEventListener('mousedown', onDocClick);
