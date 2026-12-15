@@ -9082,6 +9082,82 @@ class ChequeSuspenseFalloutRequest(BaseModel):
     dry_run: bool = True
 
 
+async def _plan_shared_credit_voids(cheque: Dict[str, Any]) -> Dict[str, Any]:
+    """This cheque's part of suspense credits it shares with other cheques.
+
+    Dec 15 2026 - a labour release paid with two cheques writes ONE excess
+    credit, cheque_no "253541, 253542". The bounce looked for the exact
+    number, so bouncing #253542 left its 4,800 in Yuvaraj's suspense. Only the
+    bounced cheque's share goes: the labour_cheque_excess allocation written
+    by the same release (same RAB, same timestamp) says how much that was.
+    A credit with no such row (releases before Nov 10 2026) is listed under
+    `unknown_share`, never guessed.
+    """
+    number = str(cheque.get("cheque_number") or "").strip()
+    out: Dict[str, Any] = {"voids": [], "already_done": [], "unknown_share": []}
+    if not number:
+        return out
+    rows = await db.contractor_suspense_ledger.find(
+        {"type": "credit", "source_type": "cheque_excess", "cheque_no": {"$regex": re.escape(number)}},
+        {"_id": 0}).to_list(200)
+    shared = []
+    for r in rows:
+        nums = [n.strip() for n in str(r.get("cheque_no") or "").split(",") if n.strip()]
+        if len(nums) > 1 and number in nums:
+            shared.append(r)
+    if not shared:
+        return out
+    allocs = await db.cheque_allocations.find(
+        {"cheque_id": cheque["cheque_id"]}, {"_id": 0}).to_list(500)
+    done = await db.contractor_suspense_ledger.find(
+        {"source_type": "cheque_bounce_reversal",
+         "reversed_ledger_id": {"$in": [r["ledger_id"] for r in shared]}}, {"_id": 0}).to_list(500)
+    for credit in shared:
+        prior = [d for d in done if d.get("reversed_ledger_id") == credit["ledger_id"]]
+        if any(d.get("reversed_cheque_id") in (None, cheque["cheque_id"]) for d in prior):
+            out["already_done"].append(credit["ledger_id"])
+            continue
+        mine = [a for a in allocs if a.get("request_id") == credit.get("reference_id")
+                and a.get("created_at") == credit.get("date")]
+        if not mine:
+            # Nothing ties this cheque to the credit: an old release, or a
+            # different cheque that happens to carry the same number.
+            out["unknown_share"].append(credit)
+            continue
+        share = sum(_num(a.get("amount")) for a in mine if a.get("source") == "labour_cheque_excess")
+        left = _num(credit.get("amount")) - sum(_num(d.get("amount")) for d in prior)
+        share = round(min(share, left), 2)
+        if share > 0.5:
+            out["voids"].append({"credit": credit, "amount": share})
+    return out
+
+
+async def _void_shared_credit(cheque: Dict[str, Any], credit: Dict[str, Any], amount: float,
+                              user: User, now: str) -> str:
+    """Cancel one cheque's share of a shared excess credit. Bills already paid
+    from it are left alone: if the money was spent, the balance goes negative
+    until one of those payments is taken back."""
+    ledger_id = f"sl_{uuid.uuid4().hex[:8]}"
+    await db.contractor_suspense_ledger.insert_one({
+        "ledger_id": ledger_id,
+        "contractor_id": credit.get("contractor_id"),
+        "contractor_name": credit.get("contractor_name"),
+        "project_id": credit.get("project_id"),
+        "amount": amount,
+        "type": "debit",
+        "source_type": "cheque_bounce_reversal",
+        "reference_id": credit.get("reference_id"),
+        "reversed_ledger_id": credit["ledger_id"],
+        "reversed_cheque_id": cheque["cheque_id"],
+        "date": now,
+        "notes": (f"Reversal: Cheque {cheque.get('cheque_number')} bounced — cancels its ₹{amount:,.0f} "
+                  f"share of the excess from cheques {credit.get('cheque_no')}"),
+        "created_by": user.user_id,
+        "created_by_name": user.name,
+    })
+    return ledger_id
+
+
 async def _reverse_cheque_pooled_suspense_credit(cheque: Dict[str, Any], user: User, dry_run: bool) -> Dict[str, Any]:
     """Core of the pooled contractor-suspense-ledger correction for a
     bounced cheque — voids the cheque_excess credit it produced and, via a
@@ -9208,6 +9284,8 @@ async def _reverse_cheque_pooled_suspense_credit(cheque: Dict[str, Any], user: U
             amt = consumed_from_target.get(row["ledger_id"])
             if not amt:
                 continue
+            if row.get("reversed_by_delete"):
+                continue  # payment already taken back; restoring it again would invent money
             ref_id = row.get("reference_id")
             if ref_id:
                 request_ids_to_reverse.add(ref_id)
@@ -9234,6 +9312,18 @@ async def _reverse_cheque_pooled_suspense_credit(cheque: Dict[str, Any], user: U
                 "ledger_id": row["ledger_id"], "reference_id": ref_id, "amount": amt,
                 "project_id": row.get("project_id"), "notes": row.get("notes"),
             })
+
+    shared = await _plan_shared_credit_voids(cheque)
+    for v in shared["voids"]:
+        c = v["credit"]
+        if not dry_run:
+            await _void_shared_credit(cheque, c, v["amount"], user, now)
+        plan["credits_reversed"].append({
+            "ledger_id": c["ledger_id"], "amount": v["amount"], "shared_credit": True,
+            "contractor_name": c.get("contractor_name"), "contractor_id": c.get("contractor_id"),
+        })
+    if shared["unknown_share"]:
+        plan["shared_credits_not_reversed"] = [c["ledger_id"] for c in shared["unknown_share"]]
 
     plan["request_ids_touched"] = sorted(request_ids_to_reverse)
     plan["total_credit_reversed"] = sum(float(c["amount"] or 0) for c in plan["credits_reversed"])
@@ -19164,6 +19254,75 @@ async def cheque_bounce_bill_trace(
         } for e in all_entries[-60:]],
     }
     return fast_json(out)
+
+
+async def _shared_cheque_bounce_rows() -> Dict[str, Any]:
+    from routes.projects import _get_contractor_suspense_balance
+    credits = await db.contractor_suspense_ledger.find(
+        {"type": "credit", "source_type": "cheque_excess", "cheque_no": {"$regex": ","}},
+        {"_id": 0, "cheque_no": 1}).to_list(5000)
+    numbers = sorted({n.strip() for c in credits for n in str(c.get("cheque_no") or "").split(",") if n.strip()})
+    cheques = await db.cheques.find(
+        {"cheque_number": {"$in": numbers}, "status": "bounced"}, {"_id": 0}).to_list(2000)
+    to_fix, review = [], []
+    for ch in cheques:
+        p = await _plan_shared_credit_voids(ch)
+        for v in p["voids"]:
+            c = v["credit"]
+            before = round(await _get_contractor_suspense_balance(c.get("contractor_id")), 2)
+            # The balance skips rows whose RAB has no live payment.
+            counted = await db.recorded_expenses.find_one(
+                {"category": "labour", "contractor_id": c.get("contractor_id"),
+                 "status": {"$nin": list(_PART_ROW_NOT_LIVE)}, "is_deleted": {"$ne": True},
+                 "$or": [{"request_id": c.get("reference_id")}, {"linked_request_ids": c.get("reference_id")}]},
+                {"_id": 1}) is not None
+            to_fix.append({
+                "cheque_id": ch["cheque_id"], "cheque_number": ch.get("cheque_number"),
+                "bounced_at": str(ch.get("bounced_at") or "")[:16], "bounce_reason": ch.get("bounce_reason"),
+                "contractor": c.get("contractor_name"), "contractor_id": c.get("contractor_id"),
+                "credit_ledger_id": c["ledger_id"], "credit_cheques": c.get("cheque_no"),
+                "credit_amount": c.get("amount"), "cancel_amount": v["amount"],
+                "balance_now": before,
+                "balance_after": round(before - (v["amount"] if counted else 0), 2)})
+        for c in p["unknown_share"]:
+            review.append({"cheque_number": ch.get("cheque_number"), "contractor": c.get("contractor_name"),
+                           "credit_ledger_id": c["ledger_id"], "credit_cheques": c.get("cheque_no"),
+                           "credit_amount": c.get("amount"), "credit_date": str(c.get("date") or "")[:10]})
+    return {"to_fix": to_fix, "needs_manual_check": review}
+
+
+@router.get("/admin/shared-cheque-bounce-scan")
+async def shared_cheque_bounce_scan(user: User = Depends(get_current_user)):
+    """READ-ONLY: labour suspense still standing on a bounced cheque because
+    the release was paid with several cheques (see _plan_shared_credit_voids)."""
+    if user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Super admin only")
+    return {"write_performed": False, **(await _shared_cheque_bounce_rows())}
+
+
+@router.post("/admin/shared-cheque-bounce-apply")
+async def shared_cheque_bounce_apply(credit_ledger_id: str, cheque_id: str, expect_balance_now: float,
+                                     user: User = Depends(get_current_user)):
+    """Apply ONE row of the scan. Refused if the contractor's balance is no
+    longer what the scan showed; a second call finds nothing to do."""
+    if user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Super admin only")
+    from routes.projects import _get_contractor_suspense_balance
+    row = next((r for r in (await _shared_cheque_bounce_rows())["to_fix"]
+                if r["credit_ledger_id"] == credit_ledger_id and r["cheque_id"] == cheque_id), None)
+    if not row:
+        raise HTTPException(status_code=409, detail="Nothing to fix for this entry — it may already be done")
+    if abs(row["balance_now"] - expect_balance_now) > 0.5:
+        raise HTTPException(status_code=409, detail=(
+            f"Suspense is now ₹{row['balance_now']:,.2f}, not ₹{expect_balance_now:,.2f} — run the scan again"))
+    cheque = await db.cheques.find_one({"cheque_id": cheque_id}, {"_id": 0})
+    credit = await db.contractor_suspense_ledger.find_one({"ledger_id": credit_ledger_id}, {"_id": 0})
+    new_id = await _void_shared_credit(cheque, credit, row["cancel_amount"], user,
+                                       datetime.now(timezone.utc).isoformat())
+    result = {**row, "new_ledger_id": new_id,
+              "balance_verified": round(await _get_contractor_suspense_balance(row["contractor_id"]), 2)}
+    await create_audit_log(user.user_id, "shared_cheque_bounce_fix", "contractor_suspense_ledger", new_id, result)
+    return {"write_performed": True, **result}
 
 
 @router.get("/admin/bounced-cheque-suspense-scan")
