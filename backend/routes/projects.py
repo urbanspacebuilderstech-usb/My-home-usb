@@ -13636,6 +13636,51 @@ async def labour_contractor_payment_summary(
     return {"count": len(rows), "rows": rows}
 
 
+def labour_suspense_by_cheque(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """What is left of each cheque in a contractor's live suspense balance:
+    [{"label": "#111126", "balance": 3000.0}], largest first.
+
+    Dec 15 2026 — the Labour twin of the Materials "Suspense by cheque" chips.
+    `rows` must be the ledger rows the balance itself counts, so the result
+    adds up to it. A labour debit does not record which cheque it drew on, so
+    the oldest credit is spent first — the same rule
+    _resolve_labour_suspense_cheque_numbers uses for the Expense list.
+    """
+    def _is_credit(r):
+        return (r.get("type") or r.get("movement") or "").lower() == "credit"
+
+    rows = sorted(rows, key=lambda r: str(r.get("date") or r.get("created_at") or ""))
+    left = {i: float(r.get("amount") or 0) for i, r in enumerate(rows)}
+    by_id = {r["ledger_id"]: i for i, r in enumerate(rows) if r.get("ledger_id")}
+    # A cheque-bounce correction cancels the exact row it names, so net it
+    # there; otherwise it would be spent from some other, good cheque.
+    for i, r in enumerate(rows):
+        target = by_id.get(r.get("reversed_ledger_id"))
+        if target is None or target == i or _is_credit(rows[target]) == _is_credit(r):
+            continue
+        take = min(left[i], left[target])
+        left[i] -= take
+        left[target] -= take
+
+    spent = sum(left[i] for i, r in enumerate(rows) if not _is_credit(r))
+    bucket: Dict[str, float] = {}
+    for i, r in enumerate(rows):
+        if not _is_credit(r):
+            continue
+        take = min(spent, left[i])
+        spent -= take
+        nums = [n.strip() for n in str(r.get("cheque_no") or "").split(",") if n.strip()]
+        label = " + ".join(f"#{n}" for n in nums) or "Other"
+        bucket[label] = bucket.get(label, 0.0) + left[i] - take
+    if spent > 0.5:
+        # More spent than was ever credited: keep the shortfall visible.
+        bucket["Other"] = bucket.get("Other", 0.0) - spent
+    return sorted(
+        [{"label": k, "balance": round(v, 2)} for k, v in bucket.items() if abs(v) > 0.5],
+        key=lambda c: -c["balance"],
+    )
+
+
 @router.get("/labour-contractor-payments/{contractor_id}/ledger")
 async def labour_contractor_payment_ledger(contractor_id: str, user: User = Depends(get_current_user)):
     """Comprehensive activity timeline for a single contractor — mirrors
@@ -13805,8 +13850,26 @@ async def labour_contractor_payment_ledger(contractor_id: str, user: User = Depe
             "reference": se.get("cheque_no") or se.get("reference_id") or se.get("ledger_id"),
         })
 
+    # Same rows as _get_contractor_suspense_balance (matched on contractor_id
+    # only), so the chips add up to the Suspense figure in the dialog header.
+    _balance_prs: set = set()
+    for exp in recorded_payments:
+        if exp.get("contractor_id") != contractor_id or exp.get("is_deleted"):
+            continue
+        if (exp.get("status") or "").lower() in _EXCLUDED_EXPENSE_STATUSES:
+            continue
+        _balance_prs.update(r for r in [exp.get("request_id"), *(exp.get("linked_request_ids") or [])] if r)
+    suspense_by_cheque = labour_suspense_by_cheque([
+        se for se in suspense_entries
+        if se.get("contractor_id") == contractor_id
+        and se.get("reference_id") in _balance_prs
+        and not (se.get("source_type") or "").lower().startswith(("expense_delete_reversal", "susp_heal"))
+        and not se.get("reversed_by_delete")
+    ])
+
     timeline.sort(key=lambda l: (l.get("date") or ""), reverse=True)
-    return {"ledger": timeline, "count": len(timeline), "contractor_name": contractor_name}
+    return {"ledger": timeline, "count": len(timeline), "contractor_name": contractor_name,
+            "suspense_by_cheque": suspense_by_cheque}
 
 
 

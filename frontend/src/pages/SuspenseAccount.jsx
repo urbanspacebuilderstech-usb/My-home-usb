@@ -492,9 +492,9 @@ export default function SuspenseAccountPage() {
   useAutoRefresh((showLoader) => Promise.all([fetchData(showLoader), loadVendorRows(showLoader), loadContractorRows(showLoader)]), 60000);
   const filteredVendorRows = vendorRows.filter(r => !vendorSearch.trim() || (r.vendor_name || '').toLowerCase().includes(vendorSearch.trim().toLowerCase()));
 
-  const [contractorLedgerDlg, setContractorLedgerDlg] = useState({ open: false, contractor: null, data: [], loading: false });
+  const [contractorLedgerDlg, setContractorLedgerDlg] = useState({ open: false, contractor: null, data: [], suspenseByCheque: [], loading: false });
   const openContractorLedger = async (row) => {
-    setContractorLedgerDlg({ open: true, contractor: row, data: [], loading: true });
+    setContractorLedgerDlg({ open: true, contractor: row, data: [], suspenseByCheque: [], loading: true });
     try {
       const key = contractorKey(row);
       const [res, rows] = await Promise.all([
@@ -502,10 +502,10 @@ export default function SuspenseAccountPage() {
         loadContractorRows(false),
       ]);
       const fresh = (rows || []).find(r => contractorKey(r) === key) || row;
-      setContractorLedgerDlg((s) => ({ ...s, contractor: fresh, data: res.data?.ledger || [], loading: false }));
+      setContractorLedgerDlg((s) => ({ ...s, contractor: fresh, data: res.data?.ledger || [], suspenseByCheque: res.data?.suspense_by_cheque || [], loading: false }));
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Failed to load ledger');
-      setContractorLedgerDlg({ open: false, contractor: null, data: [], loading: false });
+      setContractorLedgerDlg({ open: false, contractor: null, data: [], suspenseByCheque: [], loading: false });
     }
   };
 
@@ -1186,7 +1186,7 @@ export default function SuspenseAccountPage() {
 
       {/* Labour > Contractor "Ledger" view — same endpoint/shape as the
           Labour Payments contractor summary's timeline dialog. */}
-      <Dialog open={contractorLedgerDlg.open} onOpenChange={(v) => !v && setContractorLedgerDlg({ open: false, contractor: null, data: [], loading: false })}>
+      <Dialog open={contractorLedgerDlg.open} onOpenChange={(v) => !v && setContractorLedgerDlg({ open: false, contractor: null, data: [], suspenseByCheque: [], loading: false })}>
         <DialogContent className="max-w-[95vw] sm:max-w-3xl max-h-[85vh] overflow-y-auto" data-testid="lab-contractor-ledger-dialog">
           <DialogHeader>
             <DialogTitle className="text-base flex items-center gap-2">
@@ -1198,6 +1198,17 @@ export default function SuspenseAccountPage() {
               {' · '}Pending <span className="font-semibold text-blue-700">{fmt(contractorLedgerDlg.contractor?.pending_amount)}</span>
               {' · '}Suspense <span className="font-semibold text-amber-700">{fmt(contractorLedgerDlg.contractor?.suspense_balance)}</span>
             </DialogDescription>
+            {/* Dec 15 2026 — same per-cheque chips as the Materials dialog. */}
+            {contractorLedgerDlg.suspenseByCheque.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-0.5" data-testid="lab-contractor-suspense-by-cheque">
+                <span className="text-gray-400">Suspense by cheque:</span>
+                {contractorLedgerDlg.suspenseByCheque.map((c, i) => (
+                  <Badge key={i} variant="outline" className="text-[10px] bg-amber-50 text-amber-800 border-amber-200 font-normal">
+                    {c.label} <span className="font-semibold ml-1">{fmt(c.balance)}</span>
+                  </Badge>
+                ))}
+              </div>
+            )}
           </DialogHeader>
           {contractorLedgerDlg.loading ? (
             <p className="text-center text-xs text-gray-400 py-6">Loading timeline…</p>
