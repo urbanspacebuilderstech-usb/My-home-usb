@@ -4159,6 +4159,9 @@ async def collect_stage_payment(stage_id: str, collection: PaymentCollectionInpu
     stage = await db.payment_stages.find_one({"stage_id": stage_id}, {"_id": 0})
     if not stage:
         raise HTTPException(status_code=404, detail="Payment stage not found")
+
+    if await _workless_addition_stage_ids([stage]):
+        raise HTTPException(status_code=400, detail=_workless_stage_error(stage))
     
     # Additional Work payment stages require client + CRE approval before collection
     if stage.get("is_addition"):
@@ -4371,6 +4374,16 @@ async def collect_payment_bulk(
         {"project_id": project_id},
         {"_id": 0},
     ).sort([("requested_at", 1), ("sort_order", 1), ("stage_number", 1), ("created_at", 1)]).to_list(500)
+
+    # A request whose Additional Work was deleted can take no more money:
+    # named explicitly it is refused, and FIFO never spills into it.
+    workless = await _workless_addition_stage_ids(stages)
+    if workless:
+        picked = {a.stage_id for a in (body.allocations or []) if a.amount > 0}
+        for s in stages:
+            if s["stage_id"] in workless and s["stage_id"] in picked:
+                raise HTTPException(status_code=400, detail=_workless_stage_error(s))
+        stages = [s for s in stages if s["stage_id"] not in workless]
 
     # Heal addition rows whose `amount` is 0/None on the stage — true total
     # lives in additional_costs. Without this, the balance filter below drops
@@ -4623,6 +4636,10 @@ async def get_outstanding_stages(
         return False
     stages = [s for s in stages if not _is_vendor_or_labour_row(s)]
 
+    # Requests whose Additional Work was deleted cannot be collected on.
+    workless = await _workless_addition_stage_ids(stages)
+    stages = [s for s in stages if s.get("stage_id") not in workless]
+
     # Heal addition rows whose `amount` is 0/None on the stage (true total
     # lives in additional_costs: qty × price, income_received tracks partials).
     # Without this, the picker drops every addition because balance == 0.
@@ -4728,6 +4745,7 @@ async def get_outstanding_stages(
         "project_name": project.get("name"),
         "client_name": project.get("client_name"),
         "stages": out,
+        "deleted_work_stage_ids": sorted(workless),
         "total_outstanding": total,
     }
 
@@ -5402,8 +5420,151 @@ async def update_additional_cost(cost_id: str, update_data: AdditionalCostUpdate
     return {"message": "Additional cost updated"}
 
 
+# ── Payment requests whose Additional Work was deleted ──────────────────────
+# Dec 18 2026 — Mr Divakaran: the old "Underground water sump" was deleted
+# while ₹98,638 sat on its payment request, so the request was kept. Deleting
+# that income then put the request back to "pending" with no work behind it,
+# and five months later CRE collected ₹1,20,000 on it. The money is counted in
+# Total Income but no Additional Work row can show it.
+
+def _is_workless_addition_stage(stage: Dict[str, Any], live_cost_ids: set, live_section_ids: set, live_stage_ids: set) -> bool:
+    """Pure: True when an Additional Work request has no work left behind it.
+
+    Any surviving link keeps it alive: a linked row, a row still in its
+    section, or a row that itself points at the request. A legacy request that
+    never stored a link at all is left alone — nothing proves its work is gone.
+    """
+    if not stage.get("is_addition"):
+        return False
+    if stage.get("stage_id") in live_stage_ids:
+        return False
+    linked = set(stage.get("linked_addition_ids") or [])
+    if stage.get("linked_addition_id"):
+        linked.add(stage["linked_addition_id"])
+    if linked & live_cost_ids:
+        return False
+    section_id = stage.get("linked_section_id")
+    if section_id and section_id in live_section_ids:
+        return False
+    return bool(linked or section_id or "linked_addition_id" in stage or "linked_addition_ids" in stage)
+
+
+async def _workless_addition_stage_ids(stages: List[Dict[str, Any]]) -> set:
+    """stage_ids among `stages` whose Additional Work no longer exists."""
+    adds = [s for s in stages if s.get("is_addition") and s.get("stage_id")]
+    if not adds:
+        return set()
+    stage_ids = [s["stage_id"] for s in adds]
+    cost_ids = {c for s in adds for c in [*(s.get("linked_addition_ids") or []), s.get("linked_addition_id")] if c}
+    section_ids = {s["linked_section_id"] for s in adds if s.get("linked_section_id")}
+    rows = await db.additional_costs.find(
+        {"$or": [
+            {"cost_id": {"$in": list(cost_ids)}},
+            {"section_id": {"$in": list(section_ids)}},
+            {"linked_stage_id": {"$in": stage_ids}},
+        ]},
+        {"_id": 0, "cost_id": 1, "section_id": 1, "linked_stage_id": 1},
+    ).to_list(None)
+    live_costs = {r.get("cost_id") for r in rows}
+    live_sections = {r.get("section_id") for r in rows}
+    live_stages = {r.get("linked_stage_id") for r in rows}
+    return {s["stage_id"] for s in adds if _is_workless_addition_stage(s, live_costs, live_sections, live_stages)}
+
+
+def _workless_stage_error(stage: Dict[str, Any]) -> str:
+    return (f'The work for "{stage.get("stage_name") or "this request"}" was deleted from Additional Work, '
+            "so payment cannot be collected on it. Please collect on the correct work or stage.")
+
+
+async def _drop_workless_stage_if_empty(stage_id: str, user_id: str, reason: str) -> bool:
+    """Delete a request once its work is gone and no money refers to it.
+
+    An income still pointing at it (waiting, rejected, bounced...) keeps it, so
+    that entry never loses its stage."""
+    stage = await db.payment_stages.find_one({"stage_id": stage_id}, {"_id": 0})
+    if not stage or float(stage.get("amount_received") or 0) > 0.01:
+        return False
+    if not await _workless_addition_stage_ids([stage]):
+        return False
+    if await db.income.find_one({"$or": [{"payment_stage_id": stage_id}, {"stage_id": stage_id}]}, {"_id": 0, "income_id": 1}):
+        return False
+    await db.payment_stages.delete_one({"stage_id": stage_id})
+    await db.monthly_schedule_entries.delete_many({"stage_id": stage_id})
+    await create_audit_log(user_id, "delete", "payment_stage", stage_id, {
+        "reason": reason,
+        "project_id": stage.get("project_id"),
+        "stage_name": stage.get("stage_name"),
+        "amount": stage.get("amount"),
+    })
+    return True
+
+
+async def _money_on_costs(cost_ids: list) -> List[Dict[str, Any]]:
+    """Payment requests of these works that already hold collected money."""
+    if not cost_ids:
+        return []
+    return await db.payment_stages.find(
+        {"$or": [{"linked_addition_ids": {"$in": cost_ids}}, {"linked_addition_id": {"$in": cost_ids}}],
+         "amount_received": {"$gt": 0.01}},
+        {"_id": 0, "stage_id": 1, "stage_name": 1, "amount_received": 1},
+    ).to_list(500)
+
+
+def _money_on_costs_warning(held: List[Dict[str, Any]]) -> str:
+    total = sum(float(s.get("amount_received") or 0) for s in held)
+    names = ", ".join(f'"{s.get("stage_name") or "Additional Work"}"' for s in held[:3])
+    more = f" and {len(held) - 3} more" if len(held) > 3 else ""
+    return (f"₹{total:,.0f} is already collected on {names}{more}. If the work is deleted, this money stays in "
+            "Total Income but may no longer show under Additional Work.")
+
+
+@router.get("/admin/deleted-work-requests")
+async def deleted_work_requests(project_id: Optional[str] = None, user: User = Depends(get_current_user)):
+    """READ ONLY — every payment request, in all projects, whose Additional
+    Work was deleted, with the incomes sitting on it. Writes nothing."""
+    if user.role not in [UserRole.SUPER_ADMIN, UserRole.ACCOUNTANT]:
+        raise HTTPException(status_code=403, detail="Access denied")
+    query: Dict[str, Any] = {"is_addition": True}
+    if project_id:
+        query["project_id"] = project_id
+    stages = await db.payment_stages.find(query, {"_id": 0}).to_list(None)
+    gone = await _workless_addition_stage_ids(stages)
+    stages = [s for s in stages if s.get("stage_id") in gone]
+    ids = list(gone)
+    incomes = await db.income.find(
+        {"$or": [{"payment_stage_id": {"$in": ids}}, {"stage_id": {"$in": ids}}]},
+        {"_id": 0, "income_id": 1, "amount": 1, "status": 1, "payment_date": 1, "payment_mode": 1,
+         "collected_by_name": 1, "payment_stage_id": 1, "stage_id": 1},
+    ).to_list(None) if ids else []
+    projects = {p["project_id"]: p.get("name") for p in await db.projects.find(
+        {"project_id": {"$in": list({s.get("project_id") for s in stages})}},
+        {"_id": 0, "project_id": 1, "name": 1},
+    ).to_list(None)} if stages else {}
+    rows = []
+    for s in stages:
+        linked = [i for i in incomes if (i.get("payment_stage_id") or i.get("stage_id")) == s["stage_id"]]
+        rows.append({
+            "project_id": s.get("project_id"),
+            "project_name": projects.get(s.get("project_id")),
+            "stage_id": s["stage_id"],
+            "stage_name": s.get("stage_name"),
+            "amount": float(s.get("amount") or 0),
+            "amount_received": float(s.get("amount_received") or 0),
+            "approved_income": round(sum(float(i.get("amount") or 0) for i in linked if i.get("status") == "approved"), 2),
+            "incomes": linked,
+        })
+    rows.sort(key=lambda r: (-r["approved_income"], -r["amount_received"], r["project_name"] or ""))
+    return {
+        "write_performed": False,
+        "count": len(rows),
+        "with_money": sum(1 for r in rows if r["approved_income"] > 0 or r["amount_received"] > 0.01),
+        "total_approved_income": round(sum(r["approved_income"] for r in rows), 2),
+        "requests": rows,
+    }
+
+
 @router.delete("/additional-costs/{cost_id}")
-async def delete_additional_cost(cost_id: str, user: User = Depends(get_current_user)):
+async def delete_additional_cost(cost_id: str, confirm_money: bool = False, user: User = Depends(get_current_user)):
     if user.role not in [UserRole.SUPER_ADMIN, UserRole.PROJECT_MANAGER, UserRole.PLANNING, UserRole.PLANNING_PERSON]:
         raise HTTPException(status_code=403, detail="Permission denied")
     cost = await db.additional_costs.find_one({"cost_id": cost_id}, {"_id": 0})
@@ -5411,6 +5572,10 @@ async def delete_additional_cost(cost_id: str, user: User = Depends(get_current_
         already_approved = cost.get("client_approval_status") == "client_approved" or cost.get("client_approved") is True
         if already_approved and user.role != UserRole.SUPER_ADMIN:
             raise HTTPException(status_code=403, detail="Client already approved. Only Super Admin can delete.")
+    # 409 = "ask the user again"; the screens resend with confirm_money=true.
+    held = await _money_on_costs([cost_id])
+    if held and not confirm_money:
+        raise HTTPException(status_code=409, detail=_money_on_costs_warning(held))
     await db.additional_costs.delete_one({"cost_id": cost_id})
     # Clean up any linked payment_stage / monthly_schedule_entries so a deleted
     # cost cannot leave behind a ghost row that resurfaces on the CRE Payment
@@ -5418,7 +5583,12 @@ async def delete_additional_cost(cost_id: str, user: User = Depends(get_current_
     # only drop the cost from the bundle — the stage itself is removed only
     # when no linked costs remain AND no money has been received.
     await _cleanup_stages_after_cost_delete([cost_id])
-    await create_audit_log(user.user_id, "delete", "additional_cost", cost_id, {})
+    await create_audit_log(user.user_id, "delete", "additional_cost", cost_id, {
+        "project_id": (cost or {}).get("project_id"),
+        "name": (cost or {}).get("name") or (cost or {}).get("description"),
+        "amount": (cost or {}).get("estimated_amount") or (cost or {}).get("actual_amount"),
+        "money_on_request": sum(float(s.get("amount_received") or 0) for s in held),
+    })
     return {"message": "Additional cost deleted"}
 
 
@@ -5518,6 +5688,9 @@ async def bulk_delete_additional_costs(project_id: str, body: dict, user: User =
     deleting_ids = [
         d["cost_id"] for d in await db.additional_costs.find(deletable, {"_id": 0, "cost_id": 1}).to_list(5000)
     ]
+    held = await _money_on_costs(deleting_ids)
+    if held and body.get("confirm_money") is not True:
+        raise HTTPException(status_code=409, detail=_money_on_costs_warning(held))
     result = await db.additional_costs.delete_many(deletable)
     await _cleanup_stages_after_cost_delete(deleting_ids)
     await create_audit_log(user.user_id, "bulk_delete", "additional_cost", project_id, {

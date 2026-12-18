@@ -1535,7 +1535,8 @@ async def delete_income_entry(income_id: str, user: User = Depends(get_current_u
          (partial_bounce_deducted > 0), we ADD that back so the stage's
          received column reflects the original collection.
       3. If the stage drops to received=0, clear cheque-bounce flags and
-         workflow_status so the row goes back to clean Pending.
+         workflow_status so the row goes back to clean Pending — or, if its
+         Additional Work was deleted meanwhile, remove the request.
       4. Unlink the cheque that was used to pay this income (status -> open).
       5. Roll back project.advance_amount if this income was tagged as
          category='advance' / stage='advance_payment'.
@@ -1662,6 +1663,15 @@ async def delete_income_entry(income_id: str, user: User = Depends(get_current_u
                 await db.projects.update_one({"project_id": project_id}, {"$set": update_ops})
 
     await db.income.delete_one({"income_id": income_id})
+
+    # Must run after the income row is gone: the request is kept while any
+    # income still points at it. Without this, a request whose work was
+    # deleted came back as "pending" and CRE could collect on it again.
+    if summary["stage_id"]:
+        from routes.projects import _drop_workless_stage_if_empty
+        summary["request_removed"] = await _drop_workless_stage_if_empty(
+            summary["stage_id"], user.user_id, "work already deleted; last income on it deleted")
+
     await create_audit_log(user.user_id, "delete", "income", income_id, {
         "amount": amount, "rollback": True, "summary": summary,
     })

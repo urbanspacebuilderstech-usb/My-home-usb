@@ -166,7 +166,14 @@ export default function ComprehensiveProjectView() {
   const handleDeleteAdditionalCost = async (costId) => {
     if (!confirm('Delete this additional cost?')) return;
     try {
-      await axios.delete(`${API}/additional-costs/${costId}`);
+      try {
+        await axios.delete(`${API}/additional-costs/${costId}`);
+      } catch (err) {
+        // 409 = money is already collected on this work; ask again.
+        if (err.response?.status !== 409) throw err;
+        if (!window.confirm(`${err.response.data?.detail}\n\nDelete this work anyway?`)) return;
+        await axios.delete(`${API}/additional-costs/${costId}`, { params: { confirm_money: true } });
+      }
       toast.success('Additional cost deleted');
       fetchData(false);
     } catch (error) {

@@ -684,6 +684,12 @@ export default function CREBoard() {
           `${API}/projects/${stage.project_id}/outstanding-stages`,
           { params }
         );
+        // The clicked request's work was deleted — nothing can be collected on it.
+        if ((res.data?.deleted_work_stage_ids || []).includes(stage.stage_id)) {
+          setCollectDialog(false);
+          toast.error(`The work for "${stage.stage_name}" was deleted from Additional Work, so payment cannot be collected on it.`);
+          return;
+        }
         const apiStages = (res.data?.stages || []).map(s => (
           cap != null && s.stage_id === stage.stage_id ? { ...s, balance: Math.min(s.balance, cap) } : s
         ));

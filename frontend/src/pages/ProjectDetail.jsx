@@ -3378,7 +3378,14 @@ export default function ProjectDetail() {
   const handleDeleteAddition = async (costId) => {
     if (!confirm('Delete this addition?')) return;
     try {
-      await axios.delete(`${API}/additional-costs/${costId}`);
+      try {
+        await axios.delete(`${API}/additional-costs/${costId}`);
+      } catch (err) {
+        // 409 = money is already collected on this work; ask again.
+        if (err.response?.status !== 409) throw err;
+        if (!window.confirm(`${err.response.data?.detail}\n\nDelete this work anyway?`)) return;
+        await axios.delete(`${API}/additional-costs/${costId}`, { params: { confirm_money: true } });
+      }
       toast.success('Addition deleted');
       fetchData(false);
     } catch (error) {
@@ -7898,7 +7905,19 @@ export default function ProjectDetail() {
                         onClick={async () => {
                           setDeleteAllAdditionsDialog(d => ({ ...d, submitting: true }));
                           try {
-                            const res = await axios.post(`${API}/projects/${projectId}/additional-costs/bulk-delete`, { confirm: 'delete' });
+                            const url = `${API}/projects/${projectId}/additional-costs/bulk-delete`;
+                            let res;
+                            try {
+                              res = await axios.post(url, { confirm: 'delete' });
+                            } catch (err) {
+                              // 409 = money is already collected on some of these works; ask again.
+                              if (err.response?.status !== 409) throw err;
+                              if (!window.confirm(`${err.response.data?.detail}\n\nDelete all anyway?`)) {
+                                setDeleteAllAdditionsDialog(d => ({ ...d, submitting: false }));
+                                return;
+                              }
+                              res = await axios.post(url, { confirm: 'delete', confirm_money: true });
+                            }
                             toast.success(res.data?.message || 'Deleted');
                             setDeleteAllAdditionsDialog({ open: false, typed: '', submitting: false });
                             fetchData(false);
