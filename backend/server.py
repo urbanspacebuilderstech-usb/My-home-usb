@@ -49,9 +49,13 @@ class CSRFMiddleware(BaseHTTPMiddleware):
     Validates Origin/Referer header matches allowed origins for POST/PATCH/PUT/DELETE."""
     
     SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+    # Called by AI apps from their own servers. These never read the session
+    # cookie (they need a bearer token, a code or a client secret), so there
+    # is no signed-in browser to protect here.
+    COOKIELESS_PATHS = {"/api/mcp", "/api/mcp-auth/token", "/api/mcp-auth/register", "/api/mcp-auth/revoke"}
     
     async def dispatch(self, request: Request, call_next):
-        if request.method in self.SAFE_METHODS:
+        if request.method in self.SAFE_METHODS or request.url.path in self.COOKIELESS_PATHS:
             return await call_next(request)
         
         origin = request.headers.get("origin", "")
@@ -113,6 +117,9 @@ from routes.pre_construction import router as pre_construction_router
 from routes.cashflow import router as cashflow_router
 from routes.expense_split import router as expense_split_router
 from routes.project_balance import router as project_balance_router
+from mcp_connector.oauth import router as mcp_oauth_router
+from mcp_connector.protocol import router as mcp_router
+from mcp_connector.admin import router as mcp_admin_router
 
 app.include_router(auth_router, prefix="/api")
 app.include_router(projects_router, prefix="/api")
@@ -139,6 +146,9 @@ app.include_router(pre_construction_router, prefix="/api")
 app.include_router(cashflow_router, prefix="/api")
 app.include_router(expense_split_router, prefix="/api")
 app.include_router(project_balance_router, prefix="/api")
+app.include_router(mcp_oauth_router, prefix="/api")
+app.include_router(mcp_router, prefix="/api")
+app.include_router(mcp_admin_router, prefix="/api")
 
 from core.perf import RequestTimingMiddleware, start_monitoring, router as perf_router
 from core.etag import ETagMiddleware
@@ -298,6 +308,9 @@ async def startup_init():
             await coll.create_index(keys, **opts)
         except Exception as ie:
             logger.debug(f"Index {keys} on {coll.name} skipped: {ie}")
+
+    from mcp_connector.store import ensure_indexes as ensure_mcp_indexes
+    await ensure_mcp_indexes()
 
     await _safe_index(startup_db.leads, [("stage_type", 1), ("current_stage_id", 1)])
     await _safe_index(startup_db.leads, [("stage_type", 1), ("assigned_to", 1)])

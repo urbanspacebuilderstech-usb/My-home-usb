@@ -28,12 +28,39 @@ def _get_user_model():
     return User
 
 
-async def get_current_user(request: Request):
-    """Get current authenticated user with security checks"""
+async def _load_active_user(user_id: str):
     from core.models import User
 
+    user_doc = await db.users.find_one({"user_id": user_id}, {"_id": 0})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if not user_doc.get("is_active", True):
+        raise HTTPException(status_code=403, detail="Account is deactivated")
+
+    # Per-user rate limit disabled — was causing false positives on legitimate
+    # dashboard usage (each tab fires 4-8 parallel fetches and quickly hit the
+    # default 60/min cap). Re-enable selectively per route if abuse becomes a
+    # concern.
+
+    if isinstance(user_doc.get("created_at"), str):
+        user_doc["created_at"] = datetime.fromisoformat(user_doc["created_at"])
+
+    user_doc = DataMasker.mask_document(user_doc)
+
+    return User(**user_doc)
+
+
+async def get_current_user(request: Request):
+    """Get current authenticated user with security checks"""
     # IP / rate-limit derivation removed — rate limiting was disabled per
     # user request because legitimate dashboard usage was hitting the cap.
+
+    # Calls the MCP connector makes on behalf of a connected user. Only server
+    # code can put this in the ASGI scope (mcp_connector/erp.py), never a request.
+    mcp_user_id = request.scope.get("erp_mcp_user_id")
+    if mcp_user_id:
+        return await _load_active_user(mcp_user_id)
 
     session_token = request.cookies.get("session_token")
     if not session_token:
@@ -56,24 +83,7 @@ async def get_current_user(request: Request):
         await db.user_sessions.delete_one({"session_token": session_token})
         raise HTTPException(status_code=401, detail="Session expired. Please login again.")
 
-    user_doc = await db.users.find_one({"user_id": session_doc["user_id"]}, {"_id": 0})
-    if not user_doc:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    if not user_doc.get("is_active", True):
-        raise HTTPException(status_code=403, detail="Account is deactivated")
-
-    # Per-user rate limit disabled — was causing false positives on legitimate
-    # dashboard usage (each tab fires 4-8 parallel fetches and quickly hit the
-    # default 60/min cap). Re-enable selectively per route if abuse becomes a
-    # concern.
-
-    if isinstance(user_doc.get("created_at"), str):
-        user_doc["created_at"] = datetime.fromisoformat(user_doc["created_at"])
-
-    user_doc = DataMasker.mask_document(user_doc)
-
-    return User(**user_doc)
+    return await _load_active_user(session_doc["user_id"])
 
 
 async def send_notification_email(to_email: str, subject: str, html_content: str):

@@ -294,6 +294,9 @@ jobs:
             echo "==> nginx: gzip + long cache for hashed /static/ files"
             bash hostinger_setup/nginx_static_cache.sh || true
 
+            echo "==> nginx: OAuth discovery URLs for the MCP connector"
+            bash hostinger_setup/nginx_mcp.sh || true
+
             if [ "$DEPLOY_BACKEND" = "true" ]; then
               # Sep 30 2026 — Several backend workers instead of one, so a slow
               # request no longer freezes the ERP for everyone. uvicorn reads

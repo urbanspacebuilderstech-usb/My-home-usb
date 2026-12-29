@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
-import { Building2, LogOut, Settings as SettingsIcon, Users, Package, Truck, Save, Building, ArrowDownRight, GitBranch, Headphones, Wifi, RefreshCw, Circle, Smartphone, ShieldCheck, AlertTriangle } from 'lucide-react';
+import { Building2, LogOut, Settings as SettingsIcon, Users, Package, Truck, Save, Building, ArrowDownRight, GitBranch, Headphones, Wifi, RefreshCw, Circle, Smartphone, ShieldCheck, AlertTriangle, Plug } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -13,6 +13,7 @@ import MobileBottomNav from '../components/MobileBottomNav';
 import { AppHeader } from '../components/AppHeader';
 import { NumericInput } from '../components/NumericInput';
 import { useIsMobile } from '../hooks/useIsMobile';
+import McpConnectorTab from '../components/McpConnectorTab';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -381,7 +382,18 @@ export default function Settings() {
                 <ShieldCheck className="h-3 w-3 sm:h-4 sm:w-4" /> Admin Login History
               </TabsTrigger>
             )}
+            {user?.role === 'super_admin' && (
+              <TabsTrigger value="mcp-connector" className="gap-1 sm:gap-2 text-xs sm:text-sm flex-1 sm:flex-none px-2 sm:px-3" data-testid="settings-mcp-connector-tab">
+                <Plug className="h-3 w-3 sm:h-4 sm:w-4" /> MCP Connector
+              </TabsTrigger>
+            )}
           </TabsList>
+
+          {user?.role === 'super_admin' && (
+            <TabsContent value="mcp-connector">
+              <McpConnectorTab />
+            </TabsContent>
+          )}
 
           <TabsContent value="company">
             <Card>

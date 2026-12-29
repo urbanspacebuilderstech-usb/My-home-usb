@@ -166,6 +166,7 @@ const WorkflowMasterPage = lazyPage(() => import('@/pages/WorkflowMasterPage'));
 const SetupWizard = lazyPage(() => import('@/pages/SetupWizard'));
 const PaymentSchedulePage = lazyPage(() => import('@/pages/PaymentSchedulePage'));
 const ProfilePage = lazyPage(() => import('@/pages/ProfilePage'));
+const McpAuthorize = lazyPage(() => import('@/pages/McpAuthorize'));
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -225,6 +226,7 @@ function AppRouter() {
     <Suspense fallback={<PageLoader />}>
     <Routes>
       <Route path="/login" element={<Login />} />
+      <Route path="/mcp/authorize" element={<McpAuthorize />} />
       <Route path="/privacy" element={<PrivacyPolicy />} />
       <Route path="/terms" element={<TermsOfService />} />
       <Route path="/setup" element={<SetupWizard />} />
