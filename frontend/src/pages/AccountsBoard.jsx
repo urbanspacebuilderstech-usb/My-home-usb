@@ -477,7 +477,9 @@ function DrilldownPaginationBar({ pageStart, currentPage, totalPages, total, onP
   );
 }
 
-function DrilldownView({ title, entries, type, onBack, onDelete, canDelete = false, hideHeader = false }) {
+// `payeeTypeOf` (optional): e => payee type such as "Welder", shown as a small
+// badge under the Description so same-named payees can be told apart.
+function DrilldownView({ title, entries, type, onBack, onDelete, canDelete = false, hideHeader = false, payeeTypeOf = null }) {
   const [page, setPage] = useState(1);
   // Reset to page 1 when the underlying entry SET actually changes (a real
   // filter/tab switch, which changes the count). Aug 3 2026 — this used to
@@ -574,6 +576,14 @@ function DrilldownView({ title, entries, type, onBack, onDelete, canDelete = fal
                       {e.expense_type === 'material' && e.material_name && (e.quantity || e.unit) && (
                         <span className="block text-[10px] text-gray-400 font-normal">
                           {e.quantity ? Number(e.quantity).toLocaleString('en-IN') : ''}{e.unit ? ` ${e.unit}` : ''}
+                        </span>
+                      )}
+                      {payeeTypeOf && payeeTypeOf(e) && (
+                        <span
+                          className="mt-0.5 block w-fit rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700"
+                          data-testid={`drilldown-payee-type-${pageStart + i}`}
+                        >
+                          {payeeTypeOf(e)}
                         </span>
                       )}
                     </td>
@@ -743,13 +753,18 @@ function ModeDrilldownView({ label, mode, incomeEntries, expenseEntries, onBack,
     return () => { alive = false; };
   }, []);
 
-  const vendorTypeOf = (e, name) => {
+  // Type from the masters only (Welder, Mason, Cement vendor…) — '' if unknown.
+  const vendorMasterTypeOf = (e, name) => {
     const ids = [e.contractor_id, e.vendor_id, e.staff_id];
     for (const id of ids) {
       if (id && vendorTypeMap.by_id[id]) return vendorTypeMap.by_id[id];
     }
-    const byName = vendorTypeMap.by_name[name.toLowerCase()];
-    if (byName) return byName;
+    return (name && vendorTypeMap.by_name[name.toLowerCase()]) || '';
+  };
+
+  const vendorTypeOf = (e, name) => {
+    const master = vendorMasterTypeOf(e, name);
+    if (master) return master;
     // Fallback: the expense's own kind (Labour / Material / Petty Cash …).
     const kind = (e.expense_type || e.category || '').toString().replace(/_/g, ' ').trim();
     return kind ? kind.replace(/\b\w/g, c => c.toUpperCase()) : '';
@@ -940,6 +955,7 @@ function ModeDrilldownView({ label, mode, incomeEntries, expenseEntries, onBack,
             canDelete={canDelete}
             onDelete={onDeleteExpense}
             hideHeader
+            payeeTypeOf={(e) => vendorMasterTypeOf(e, (e.vendor_name || '').trim())}
           />
         </TabsContent>
       </Tabs>
