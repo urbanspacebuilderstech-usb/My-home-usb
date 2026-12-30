@@ -2132,7 +2132,10 @@ async def get_labour_contractors(user: User = Depends(get_current_user)):
     if user.role not in [UserRole.SUPER_ADMIN, UserRole.PLANNING, UserRole.PLANNING_PERSON, UserRole.ACCOUNTANT]:
         raise HTTPException(status_code=403, detail="Permission denied")
     
-    contractors = await db.labour_contractors.find({"is_active": True}, {"_id": 0}).to_list(100)
+    # Dec 30 2026 — was .to_list(100): with 100 active contractors, every new
+    # one (e.g. "Nirmal") was saved but silently cut from the list, search and
+    # every contractor dropdown fed by this endpoint. No cap now.
+    contractors = await db.labour_contractors.find({"is_active": True}, {"_id": 0}).to_list(None)
     return contractors
 
 

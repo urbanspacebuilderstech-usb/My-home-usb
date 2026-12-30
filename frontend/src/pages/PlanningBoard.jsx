@@ -3078,6 +3078,7 @@ export default function PlanningBoard({ embedded = false }) {
                   <table className="w-full text-sm" data-testid="contractors-table">
                     <thead className="bg-gray-50 border-y">
                       <tr>
+                        <th className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase w-16">S.No</th>
                         <th className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Name</th>
                         <th className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase">Work Types</th>
                         <th className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase hidden sm:table-cell">Phone</th>
@@ -3087,9 +3088,10 @@ export default function PlanningBoard({ embedded = false }) {
                     </thead>
                     <tbody className="divide-y">
                       {filteredContractors.length === 0 ? (
-                        <tr><td colSpan="5" className="p-8 text-center text-gray-400">No contractors found</td></tr>
-                      ) : filteredContractors.map((c) => (
+                        <tr><td colSpan="6" className="p-8 text-center text-gray-400">No contractors found</td></tr>
+                      ) : filteredContractors.map((c, idx) => (
                         <tr key={c.contractor_id} className="hover:bg-gray-50" data-testid={`contractor-row-${c.contractor_id}`}>
+                          <td className="px-4 py-2.5 text-gray-400" data-testid={`contractor-sno-${c.contractor_id}`}>{idx + 1}</td>
                           <td className="px-4 py-2.5">
                             <div className="flex items-center gap-2">
                               <p className="font-medium">{c.name}</p>
