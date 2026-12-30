@@ -6700,6 +6700,75 @@ async def delete_vendor_master(vendor_id: str, user: User = Depends(get_current_
 
 # ==================== VENDOR CATEGORIES ====================
 
+@router.get("/accountant/vendor-type-map")
+async def get_vendor_type_map(user: User = Depends(get_current_user)):
+    """Payee -> type lookup for the Accounts > Expense "Search Vendor" filter.
+
+    Many payees share a first name (Venkatesan, Venkatesh, Venkatesh Bricks…),
+    so the dropdown shows each one's trade/category next to the name, e.g.
+    "Venkatesan · Welder". Built from the masters that own that information:
+    labour contractors (work_types), contractors (contractor_type), the vendor
+    master (vendor_type / labour_category / category) and HR staff
+    (designation). Returns `by_id` (contractor_id / vendor_id / staff_id) and
+    `by_name` (lower-cased name); names held by several masters get every type.
+    """
+    allowed = [UserRole.SUPER_ADMIN, UserRole.GENERAL_MANAGER, UserRole.ACCOUNTANT,
+               UserRole.PLANNING, UserRole.PLANNING_PERSON, UserRole.PROCUREMENT,
+               UserRole.PROJECT_MANAGER]
+    if user.role not in allowed:
+        raise HTTPException(status_code=403, detail="Access denied to vendor data")
+
+    by_id: Dict[str, List[str]] = {}
+    by_name: Dict[str, List[str]] = {}
+
+    def _pretty(t) -> str:
+        return str(t or "").replace("_", " ").strip().title()
+
+    def _add(ids, name, types):
+        types = [t for t in (_pretty(x) for x in types) if t]
+        if not types:
+            return
+        for i in ids:
+            if i:
+                bucket = by_id.setdefault(str(i), [])
+                bucket.extend(t for t in types if t not in bucket)
+        key = (name or "").strip().lower()
+        if key:
+            bucket = by_name.setdefault(key, [])
+            bucket.extend(t for t in types if t not in bucket)
+
+    async for c in db.labour_contractors.find(
+            {}, {"_id": 0, "contractor_id": 1, "name": 1, "work_types": 1}):
+        _add([c.get("contractor_id")], c.get("name"), (c.get("work_types") or []) or ["Labour Contractor"])
+
+    async for c in db.contractors.find(
+            {}, {"_id": 0, "contractor_id": 1, "id": 1, "name": 1, "contractor_type": 1, "categories": 1}):
+        types = [c.get("contractor_type")] if c.get("contractor_type") else (c.get("categories") or [])
+        _add([c.get("contractor_id"), c.get("id")], c.get("name"), types or ["Contractor"])
+
+    async for v in db.vendor_master.find(
+            {}, {"_id": 0, "vendor_id": 1, "name": 1, "vendor_type": 1, "labour_category": 1, "category": 1}):
+        if v.get("vendor_type"):
+            types = [v["vendor_type"]]
+        elif v.get("labour_category"):
+            types = [v["labour_category"]]
+        elif v.get("category"):
+            types = [f"{v['category']} vendor"]
+        else:
+            types = ["Vendor"]
+        _add([v.get("vendor_id")], v.get("name"), types)
+
+    async for s in db.staff.find(
+            {}, {"_id": 0, "staff_id": 1, "name": 1, "designation": 1}):
+        if s.get("designation"):
+            _add([s.get("staff_id")], s.get("name"), [s["designation"]])
+
+    return {
+        "by_id": {k: " / ".join(v) for k, v in by_id.items()},
+        "by_name": {k: " / ".join(v) for k, v in by_name.items()},
+    }
+
+
 @router.get("/vendor-categories")
 async def get_vendor_categories(user: User = Depends(get_current_user)):
     """Get all vendor categories"""

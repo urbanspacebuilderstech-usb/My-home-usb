@@ -35,12 +35,18 @@ export default function MaterialSearchSelect({
   const selectedNamesLower = selectedNames.map(n => n.toLowerCase());
   const isSelected = (name) => selectedNamesLower.includes(name.toLowerCase());
 
+  const selectedItem = !multiple
+    ? materials.find(m => m.name.toLowerCase() === (value || '').toLowerCase())
+    : null;
   const selectedLabel = multiple
     ? (selectedNames.length === 0 ? placeholder : selectedNames.length === 1 ? selectedNames[0] : `${selectedNames.length} materials selected`)
-    : (materials.find(m => m.name.toLowerCase() === (value || '').toLowerCase())?.name || placeholder);
+    : (selectedItem ? (selectedItem.type ? `${selectedItem.name} · ${selectedItem.type}` : selectedItem.name) : placeholder);
 
-  const filtered = query.trim()
-    ? materials.filter(m => m.name.toLowerCase().includes(query.trim().toLowerCase()))
+  // Optional `type` on an item (e.g. vendor "Welder") is searchable too, so
+  // typing "welder" finds "Venkatesan".
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? materials.filter(m => m.name.toLowerCase().includes(q) || (m.type || '').toLowerCase().includes(q))
     : materials;
   const accentBg = accent === 'indigo' ? 'bg-indigo-50 text-indigo-700' :
                     accent === 'amber' ? 'bg-amber-50 text-amber-700' :
@@ -91,7 +97,7 @@ export default function MaterialSearchSelect({
             <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-gray-400" />
             <Input
               autoFocus
-              placeholder={`Search ${noun}...`}
+              placeholder={materials.some(m => m.type) ? `Search ${noun} or type...` : `Search ${noun}...`}
               value={query}
               onChange={e => setQuery(e.target.value)}
               className="pl-8 h-8 text-xs"
@@ -134,6 +140,15 @@ export default function MaterialSearchSelect({
               <span className="flex items-center gap-2">
                 <Check className={`h-3.5 w-3.5 flex-shrink-0 ${isSelected(m.name) ? 'opacity-100' : 'opacity-0'}`} />
                 <span className="truncate">{m.name}</span>
+                {m.type && (
+                  <span
+                    className="ml-auto flex-shrink-0 max-w-[45%] truncate rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700"
+                    title={m.type}
+                    data-testid={`${testId}-type-${m.name}`}
+                  >
+                    {m.type}
+                  </span>
+                )}
               </span>
               <span className="pl-5.5 ml-5 text-[10px] text-gray-400 font-normal">
                 {m.qty ? `Qty: ${m.qty.toLocaleString('en-IN')}${m.unit ? ` ${m.unit}` : ''} · ` : ''}

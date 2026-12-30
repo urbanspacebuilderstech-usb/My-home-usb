@@ -730,21 +730,52 @@ function ModeDrilldownView({ label, mode, incomeEntries, expenseEntries, onBack,
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [projectDateFilteredExpense]);
 
+  // Dec 30 2026 — payee -> type lookup (Welder, Mason, Cement vendor, Site
+  // Engineer…) so same-named vendors ("Venkatesan", "Venkatesh") can be told
+  // apart in the Search Vendor dropdown. Fetched once; failure just means no
+  // master type, and the row's own expense type is used instead.
+  const [vendorTypeMap, setVendorTypeMap] = useState({ by_id: {}, by_name: {} });
+  useEffect(() => {
+    let alive = true;
+    axios.get(`${API}/accountant/vendor-type-map`)
+      .then(res => { if (alive && res.data) setVendorTypeMap({ by_id: res.data.by_id || {}, by_name: res.data.by_name || {} }); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const vendorTypeOf = (e, name) => {
+    const ids = [e.contractor_id, e.vendor_id, e.staff_id];
+    for (const id of ids) {
+      if (id && vendorTypeMap.by_id[id]) return vendorTypeMap.by_id[id];
+    }
+    const byName = vendorTypeMap.by_name[name.toLowerCase()];
+    if (byName) return byName;
+    // Fallback: the expense's own kind (Labour / Material / Petty Cash …).
+    const kind = (e.expense_type || e.category || '').toString().replace(/_/g, ' ').trim();
+    return kind ? kind.replace(/\b\w/g, c => c.toUpperCase()) : '';
+  };
+
   // Vendors available under the current project/date filters — same grouping
-  // pattern as `materials` above, keyed by vendor_name instead.
+  // pattern as `materials` above, keyed by vendor_name instead. Each vendor
+  // also carries `type` (all distinct types seen for that name).
   const vendors = React.useMemo(() => {
     const map = new Map();
     projectDateFilteredExpense.forEach(e => {
       const name = (e.vendor_name || '').trim();
       if (!name) return;
       const key = name.toLowerCase();
-      if (!map.has(key)) map.set(key, { name, count: 0, amount: 0 });
+      if (!map.has(key)) map.set(key, { name, count: 0, amount: 0, types: new Set() });
       const v = map.get(key);
       v.count += 1;
       v.amount += Number(e.amount || 0);
+      const t = vendorTypeOf(e, name);
+      if (t) t.split(' / ').forEach(x => v.types.add(x));
     });
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [projectDateFilteredExpense]);
+    return Array.from(map.values())
+      .map(({ types, ...v }) => ({ ...v, type: Array.from(types).join(' / ') }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectDateFilteredExpense, vendorTypeMap]);
 
   const filteredExpense = projectDateFilteredExpense
     .filter(e => materialFilter.length === 0 || materialFilter.some(m => m.toLowerCase() === (e.material_name || e.description || '').trim().toLowerCase()))
@@ -829,7 +860,7 @@ function ModeDrilldownView({ label, mode, incomeEntries, expenseEntries, onBack,
           value={vendorFilter}
           onChange={setVendorFilter}
           placeholder="Search Vendor"
-          width="w-60"
+          width="w-72"
           testId="mode-drilldown-vendor"
           allLabel="All Vendors"
           noun="vendor"
