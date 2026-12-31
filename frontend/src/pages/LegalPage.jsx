@@ -38,6 +38,7 @@ function Shell({ title, children }) {
           <div className="flex flex-wrap gap-x-5 gap-y-2">
             <Link to="/privacy" className="text-amber-700 hover:underline">Privacy Policy</Link>
             <Link to="/terms" className="text-amber-700 hover:underline">Terms of Service</Link>
+            <Link to="/data-deletion" className="text-amber-700 hover:underline">Data Deletion</Link>
             <Link to="/login" className="text-amber-700 hover:underline">Sign in</Link>
           </div>
           <p className="mt-4">
@@ -140,7 +141,9 @@ export function PrivacyPolicy() {
         If you are a client or an enquirer and want to know what we hold about you, or want
         it corrected or deleted, email{' '}
         <a className="text-amber-700 hover:underline" href={`mailto:${CONTACT}`}>{CONTACT}</a>{' '}
-        and we will respond. You can also review or remove this application&apos;s access to
+        and we will respond (see{' '}
+        <Link to="/data-deletion" className="text-amber-700 hover:underline">Data Deletion Instructions</Link>).
+        You can also review or remove this application&apos;s access to
         your Google account at{' '}
         <a
           className="text-amber-700 hover:underline"
@@ -235,6 +238,71 @@ export function TermsOfService() {
       <H>Contact</H>
       <p>
         {COMPANY} — <a className="text-amber-700 hover:underline" href={`mailto:${CONTACT}`}>{CONTACT}</a>
+      </p>
+    </Shell>
+  );
+}
+
+// Dec 31 2026 — Public Data Deletion Instructions page, for the "Data deletion
+// instructions URL" Meta requires on the WhatsApp Cloud API app
+// (https://www.myhomeusb.com/data-deletion). Public like /privacy — Meta checks
+// it without signing in.
+export function DataDeletion() {
+  const mail = `mailto:${CONTACT}?subject=${encodeURIComponent('Data deletion request')}`;
+  return (
+    <Shell title="Data Deletion Instructions">
+      <p>
+        This page explains how to ask {COMPANY} to delete the personal data {PRODUCT} holds
+        about you, including data received when you message us on WhatsApp.
+      </p>
+
+      <H>What data we may hold</H>
+      <ul className="list-disc pl-5 space-y-1.5">
+        <li><strong>WhatsApp data</strong> — your phone number, your WhatsApp profile name, the messages you send us, the messages we send you, and their delivery and read status.</li>
+        <li><strong>Enquiry data</strong> — your name, phone number, email address, location and enquiry details, if you contacted us about building a home.</li>
+        <li><strong>Client data</strong> — if you became our client, your project, estimate and payment records.</li>
+      </ul>
+
+      <H>How to request deletion</H>
+      <ol className="list-decimal pl-5 space-y-1.5">
+        <li>
+          Email{' '}
+          <a className="text-amber-700 hover:underline" href={mail}>{CONTACT}</a>{' '}
+          with the subject <strong>&quot;Data deletion request&quot;</strong>.
+        </li>
+        <li>Include your full name and the phone number you used with us (including the WhatsApp number, if different), so we can find your records.</li>
+        <li>Say whether you want all of your data deleted, or only your WhatsApp messages.</li>
+      </ol>
+      <p>
+        We will confirm that we received your request within 7 days, and complete the
+        deletion within 30 days. We may ask you to confirm the request from the same phone
+        number or email address before deleting anything, so that nobody else can delete
+        your data.
+      </p>
+
+      <H>What gets deleted</H>
+      <p>
+        We delete your WhatsApp messages and their delivery records, your enquiry record and
+        the contact details linked to it, and any copies held in this application.
+      </p>
+
+      <H>What we may have to keep</H>
+      <p>
+        If you are or were our client, we may have to keep invoices, payment records and
+        contract documents for as long as Indian accounting and tax law requires. We keep
+        only what the law requires, and delete it when that period ends.
+      </p>
+
+      <H>Stop receiving WhatsApp messages</H>
+      <p>
+        If you only want us to stop messaging you, reply <strong>STOP</strong> to any of our
+        WhatsApp messages. We will stop sending you messages, but your existing data will
+        not be deleted unless you also send a deletion request as described above.
+      </p>
+
+      <H>Contact</H>
+      <p>
+        {COMPANY} — <a className="text-amber-700 hover:underline" href={mail}>{CONTACT}</a>
       </p>
     </Shell>
   );
