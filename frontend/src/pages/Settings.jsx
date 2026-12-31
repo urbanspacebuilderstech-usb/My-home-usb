@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
-import { Building2, LogOut, Settings as SettingsIcon, Users, Package, Truck, Save, Building, ArrowDownRight, GitBranch, Headphones, Wifi, RefreshCw, Circle, Smartphone, ShieldCheck, AlertTriangle, Plug } from 'lucide-react';
+import { Building2, LogOut, Settings as SettingsIcon, Users, Package, Truck, Save, Building, ArrowDownRight, GitBranch, Headphones, Wifi, RefreshCw, Circle, Smartphone, ShieldCheck, AlertTriangle, Plug, MessageCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -14,6 +14,7 @@ import { AppHeader } from '../components/AppHeader';
 import { NumericInput } from '../components/NumericInput';
 import { useIsMobile } from '../hooks/useIsMobile';
 import McpConnectorTab from '../components/McpConnectorTab';
+import WhatsAppSetupTab from '../components/WhatsAppSetupTab';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -387,11 +388,21 @@ export default function Settings() {
                 <Plug className="h-3 w-3 sm:h-4 sm:w-4" /> MCP Connector
               </TabsTrigger>
             )}
+            {user?.role === 'super_admin' && (
+              <TabsTrigger value="whatsapp-setup" className="gap-1 sm:gap-2 text-xs sm:text-sm flex-1 sm:flex-none px-2 sm:px-3" data-testid="settings-whatsapp-setup-tab">
+                <MessageCircle className="h-3 w-3 sm:h-4 sm:w-4" /> WhatsApp Setup
+              </TabsTrigger>
+            )}
           </TabsList>
 
           {user?.role === 'super_admin' && (
             <TabsContent value="mcp-connector">
               <McpConnectorTab />
+            </TabsContent>
+          )}
+          {user?.role === 'super_admin' && (
+            <TabsContent value="whatsapp-setup">
+              <WhatsAppSetupTab />
             </TabsContent>
           )}
 
