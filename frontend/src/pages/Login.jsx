@@ -9,6 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import axios from 'axios';
 import { toast } from 'sonner';
 import LoginCelebration from '@/components/LoginCelebration';
+import LoginFireworks from '@/components/LoginFireworks';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -227,6 +228,8 @@ export default function Login() {
       </div>
 
       {branding.login_animation?.active && <LoginCelebration cardRef={loginCardRef} />}
+      {/* Google-style X + fireworks buttons — same HR on/off window as the mascot */}
+      {branding.login_animation?.active && <LoginFireworks />}
 
       {/* Glassmorphism Card */}
       <div
