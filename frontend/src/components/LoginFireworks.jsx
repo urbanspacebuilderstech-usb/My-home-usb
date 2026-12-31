@@ -16,6 +16,10 @@ const PALETTES = [
 const GRAVITY = 0.04;
 const SHOW_MS = 6500;
 
+// True from 20 Dec to 10 Jan — Login.jsx then shows only these fireworks
+// (no Diwali mascot / flower pots).
+export const isNewYearSeason = (now = new Date()) => !!newYearGreeting(now);
+
 function newYearGreeting(now = new Date()) {
   const m = now.getMonth(), d = now.getDate();
   if (m === 11 && d >= 20) return `Happy New Year ${now.getFullYear() + 1}`;
@@ -23,7 +27,7 @@ function newYearGreeting(now = new Date()) {
   return '';
 }
 
-export default function LoginFireworks() {
+export default function LoginFireworks({ autoPlay = false }) {
   const canvasRef = useRef(null);
   const stopRef = useRef(null);
   const [visible, setVisible] = useState(true);
@@ -32,6 +36,13 @@ export default function LoginFireworks() {
   const reduceMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
   useEffect(() => () => stopRef.current?.(), []);
+  // Play the show once when the page opens; the button replays it.
+  useEffect(() => {
+    if (!autoPlay || reduceMotion) return undefined;
+    const t = setTimeout(() => play(), 700);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoPlay]);
 
   const play = () => {
     stopRef.current?.();

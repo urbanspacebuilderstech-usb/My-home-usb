@@ -9,7 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import axios from 'axios';
 import { toast } from 'sonner';
 import LoginCelebration from '@/components/LoginCelebration';
-import LoginFireworks from '@/components/LoginFireworks';
+import LoginFireworks, { isNewYearSeason } from '@/components/LoginFireworks';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -227,9 +227,12 @@ export default function Login() {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] rounded-full bg-amber-50/40 blur-3xl" />
       </div>
 
-      {branding.login_animation?.active && <LoginCelebration cardRef={loginCardRef} />}
-      {/* Google-style X + fireworks buttons — same HR on/off window as the mascot */}
-      {branding.login_animation?.active && <LoginFireworks />}
+      {/* Celebration window (HR Portal → Settings → Animation): New Year season
+          (20 Dec–10 Jan) shows only the fireworks show + X / fireworks buttons;
+          any other window (e.g. Diwali) shows the mascot with flower pots. */}
+      {branding.login_animation?.active && (isNewYearSeason()
+        ? <LoginFireworks autoPlay />
+        : <LoginCelebration cardRef={loginCardRef} />)}
 
       {/* Glassmorphism Card */}
       <div
