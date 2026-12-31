@@ -23,6 +23,7 @@ import { AppHeader } from '../components/AppHeader';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { useIsMobile } from '../hooks/useIsMobile';
 import LeadContactActions from '../components/LeadContactActions';
+import { LeadWhatsAppDialog, LeadWhatsAppPanel, WhatsAppLeadButton, useWhatsAppUnread } from '../components/LeadWhatsApp';
 import { NumericInput } from '../components/NumericInput';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
@@ -665,6 +666,10 @@ export default function CRMPreSales() {
   // Pre-Sales staff only ever see their own leads here; the backend enforces
   // that too. Every deletion shows on the Priority Board's Deleted Leads timeline.
   const canDeleteLead = ['super_admin', 'sales_head', 'pre_sales'].includes(user?.role);
+  // WhatsApp chat with the lead (Settings → WhatsApp Setup connection).
+  const canWhatsApp = ['super_admin', 'cre', 'sales_head', 'pre_sales'].includes(user?.role);
+  const waUnread = useWhatsAppUnread(canWhatsApp);
+  const [whatsAppLead, setWhatsAppLead] = useState(null);
   // Sep 29 2026 — Lead Transfer column (list view): hand a lead to another
   // Pre-Sales executive.
   const canTransferLead = ['super_admin', 'sales_head'].includes(user?.role);
@@ -1396,6 +1401,9 @@ export default function CRMPreSales() {
                               <LeadContactActions phone={lead.phone} />
                             </div>
                           )}
+                          {canWhatsApp && waUnread.counts[lead.lead_id] > 0 && (
+                            <WhatsAppLeadButton unread={waUnread.counts[lead.lead_id]} onClick={() => setWhatsAppLead(lead)} />
+                          )}
                         </div>
                       </div>
                       {/* Full card width so the buttons line up under Call/WhatsApp;
@@ -1593,6 +1601,9 @@ export default function CRMPreSales() {
                               <Calendar className="h-3 w-3 mr-0.5" /> Follow-up
                             </Button>
                           )}
+                          {canWhatsApp && (
+                            <WhatsAppLeadButton unread={waUnread.counts[lead.lead_id] || 0} onClick={() => setWhatsAppLead(lead)} testId={`whatsapp-row-btn-${lead.lead_id}`} />
+                          )}
                           <Button 
                             variant="ghost" 
                             size="sm"
@@ -1787,6 +1798,9 @@ export default function CRMPreSales() {
                             >
                               <Edit2 className="h-3 w-3" />
                             </Button>
+                            {canWhatsApp && (
+                              <WhatsAppLeadButton small unread={waUnread.counts[lead.lead_id] || 0} onClick={() => setWhatsAppLead(lead)} />
+                            )}
                             <Button 
                               variant="ghost" 
                               size="sm"
@@ -2021,13 +2035,21 @@ export default function CRMPreSales() {
                   carries the top spacing, so nothing shows above the tabs) and
                   switching tabs never needs a scroll back up. */}
               <div className="sticky top-0 z-10 bg-white pt-3 sm:pt-2 pb-1 -mx-4 px-4 sm:-mx-6 sm:px-6">
-              <TabsList className="flex w-full justify-start overflow-x-auto sm:grid sm:grid-cols-6">
+              <TabsList className={`flex w-full justify-start overflow-x-auto sm:grid ${canWhatsApp ? 'sm:grid-cols-7' : 'sm:grid-cols-6'}`}>
                 <TabsTrigger value="overview">Overview</TabsTrigger>
                 <TabsTrigger value="history" data-testid="lead-detail-history-tab">History</TabsTrigger>
                 <TabsTrigger value="timeline">Timeline</TabsTrigger>
                 <TabsTrigger value="remarks">Remarks</TabsTrigger>
                 <TabsTrigger value="followup">Follow-up</TabsTrigger>
                 <TabsTrigger value="activity">Activity</TabsTrigger>
+                {canWhatsApp && (
+                  <TabsTrigger value="whatsapp" className="gap-1" data-testid="tab-whatsapp">
+                    WhatsApp
+                    {waUnread.counts[selectedLead.lead_id] > 0 && (
+                      <span className="min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] leading-4 font-semibold">{waUnread.counts[selectedLead.lead_id]}</span>
+                    )}
+                  </TabsTrigger>
+                )}
               </TabsList>
               </div>
               
@@ -2582,6 +2604,13 @@ export default function CRMPreSales() {
                 </div>
               </TabsContent>
               
+              {/* WhatsApp Tab */}
+              {canWhatsApp && (
+                <TabsContent value="whatsapp" className="mt-4">
+                  {detailTab === 'whatsapp' && <LeadWhatsAppPanel lead={selectedLead} onRead={waUnread.markRead} />}
+                </TabsContent>
+              )}
+
               {/* Activity Tab */}
               <TabsContent value="activity" className="mt-4">
                 <Card>
@@ -3327,6 +3356,14 @@ export default function CRMPreSales() {
         }}
       />
 
+      {canWhatsApp && (
+        <LeadWhatsAppDialog
+          lead={whatsAppLead}
+          open={!!whatsAppLead}
+          onOpenChange={(o) => { if (!o) setWhatsAppLead(null); }}
+          onRead={waUnread.markRead}
+        />
+      )}
       <MobileBottomNav user={user} />
     </div>
   );

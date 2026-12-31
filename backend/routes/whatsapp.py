@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -39,9 +39,10 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
+from pymongo.errors import DuplicateKeyError
 
 from core.database import db
-from core.deps import create_audit_log, get_current_user
+from core.deps import create_audit_log, create_notification, get_current_user
 from core.models import User, UserRole
 
 logger = logging.getLogger(__name__)
@@ -838,14 +839,31 @@ async def webhook_receive(request: Request):
     return {"ok": True}
 
 
+_STATUS_RANK = {"accepted": 0, "sent": 1, "delivered": 2, "read": 3}
+
+
 async def _handle_status(st: dict):
+    """Receipts can arrive late or out of order (read before delivered); a
+    status never moves backwards, and a delivered/read message never turns
+    into failed."""
     msg_id, status = st.get("id"), st.get("status")
     if not msg_id or status not in ("sent", "delivered", "read", "failed"):
         return
-    update = {"status": status, f"{status}_at": _ts(st.get("timestamp"))}
+    ts = _ts(st.get("timestamp"))
+    current = await db.wa_messages.find_one({"message_id": msg_id}, {"_id": 0, "status": 1})
+    if not current:
+        return
+    cur = current.get("status") or "accepted"
+    update = {f"{status}_at": ts}
     if status == "failed":
-        errs = st.get("errors") or [{}]
-        update["error"] = _META_ERRORS.get(errs[0].get("code")) or errs[0].get("title") or errs[0].get("message") or "Failed"
+        if _STATUS_RANK.get(cur, 0) < 2:
+            errs = st.get("errors") or [{}]
+            update["status"] = "failed"
+            update["error"] = _META_ERRORS.get(errs[0].get("code")) or errs[0].get("title") or errs[0].get("message") or "Failed"
+    elif cur == "failed" or _STATUS_RANK[status] > _STATUS_RANK.get(cur, 0):
+        update["status"] = status
+        if status == "read":
+            update.setdefault("delivered_at", ts)
     await db.wa_messages.update_one({"message_id": msg_id}, {"$set": update})
 
 
@@ -871,16 +889,311 @@ async def _handle_inbound(s: dict, msg: dict, profile_name: str):
         return
     if await db.wa_messages.find_one({"message_id": msg_id}, {"_id": 1}):
         return  # Meta retried a delivery we already stored
+    await _ensure_indexes()
     text = inbound_text(msg)
     ts = _ts(msg.get("timestamp"))
     lead = await _find_lead_by_phone(s, wa_phone) or {}
-    await db.wa_messages.insert_one({
-        "message_id": msg_id, "wa_phone": wa_phone, "direction": "in", "type": msg.get("type", ""),
-        "text": text, "status": "received", "timestamp": ts, "profile_name": profile_name,
-        "lead_id": lead.get("lead_id", ""), "read_by_us": False,
-    })
-    if lead.get("lead_id"):
+    lead_id = lead.get("lead_id", "")
+    had_unread = bool(lead_id) and bool(await db.wa_messages.find_one(
+        {"lead_id": lead_id, "direction": "in", "read_by_us": False}, {"_id": 1}))
+    try:
+        await db.wa_messages.insert_one({
+            "message_id": msg_id, "wa_phone": wa_phone, "direction": "in", "type": msg.get("type", ""),
+            "text": text, "status": "received", "timestamp": ts, "profile_name": profile_name,
+            "lead_id": lead_id, "read_by_us": False,
+        })
+    except DuplicateKeyError:
+        return  # a parallel retry of the same delivery got there first
+    if lead_id:
         set_fields = {"wa_last_reply_at": ts, "wa_last_reply_text": text[:500]}
         if " ".join(text.lower().split()) in OPT_OUT_WORDS:
             set_fields["wa_opt_out"] = True
-        await db.leads.update_one({"lead_id": lead["lead_id"]}, {"$set": set_fields})
+        await db.leads.update_one({"lead_id": lead_id}, {"$set": set_fields})
+        # One notification per burst of replies: only when nothing was unread.
+        full = await db.leads.find_one({"lead_id": lead_id}, {"_id": 0, "assigned_to": 1, "name": 1})
+        if not had_unread and (full or {}).get("assigned_to"):
+            try:
+                await create_notification(full["assigned_to"],
+                                          f"WhatsApp reply from {full.get('name') or wa_phone}: {text[:120]}")
+            except Exception:
+                logger.warning("WhatsApp reply notification failed", exc_info=True)
+
+
+# ============================ lead messaging (Sales / Pre-Sales) ============================
+# Sales and Pre-Sales staff message their own leads; Super Admin, CRE and
+# Sales Head can message any lead — the same rule as the lead pages.
+
+FULL_ACCESS_ROLES = {"super_admin", "cre", "sales_head"}
+REPLY_WINDOW_HOURS = 24
+_indexes_ready = False
+
+
+async def _ensure_indexes():
+    """Unique message_id / client_msg_id stop duplicate webhook records and
+    double-clicked sends. Partial filters skip docs that lack the field."""
+    global _indexes_ready
+    if _indexes_ready:
+        return
+    try:
+        await db.wa_messages.create_index("message_id", unique=True,
+                                          partialFilterExpression={"message_id": {"$type": "string"}})
+        await db.wa_messages.create_index("client_msg_id", unique=True,
+                                          partialFilterExpression={"client_msg_id": {"$type": "string"}})
+        await db.wa_messages.create_index([("lead_id", 1), ("timestamp", 1)])
+        await db.wa_messages.create_index([("wa_phone", 1), ("timestamp", 1)])
+        _indexes_ready = True
+    except Exception:
+        logger.warning("Creating wa_messages indexes failed", exc_info=True)
+
+
+def _role(user: User) -> str:
+    return user.role if isinstance(user.role, str) else getattr(user.role, "value", str(user.role))
+
+
+async def _lead_for_user(lead_id: str, user: User) -> dict:
+    lead = await db.leads.find_one({"lead_id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    role = _role(user)
+    if role in FULL_ACCESS_ROLES:
+        return lead
+    own = lead.get("assigned_to") == user.user_id
+    if own and ((role == "sales" and lead.get("stage_type") == "sales")
+                or (role == "pre_sales" and lead.get("stage_type") == "pre_sales")):
+        return lead
+    raise HTTPException(status_code=403, detail="You can message only your own leads")
+
+
+def _lead_phones(lead: dict, s: dict) -> List[str]:
+    out = []
+    for field in ("phone", "alternative_phone"):
+        p = normalize_phone(lead.get(field) or "", s["local_country_code"])
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+async def _conversation_query(lead: dict, s: dict) -> dict:
+    phones = _lead_phones(lead, s)
+    return {"$or": [{"lead_id": lead["lead_id"]}] + ([{"wa_phone": {"$in": phones}}] if phones else [])}
+
+
+async def _window(lead: dict, s: dict) -> dict:
+    """Meta allows free text only within 24 h of the client's last message."""
+    phones = _lead_phones(lead, s)
+    q = {"direction": "in", "$or": [{"lead_id": lead["lead_id"]}] + ([{"wa_phone": {"$in": phones}}] if phones else [])}
+    last = await db.wa_messages.find_one(q, {"_id": 0, "timestamp": 1}, sort=[("timestamp", -1)])
+    if not last:
+        return {"open": False, "expires_at": None}
+    try:
+        expires = datetime.fromisoformat(last["timestamp"]) + timedelta(hours=REPLY_WINDOW_HOURS)
+    except Exception:
+        return {"open": False, "expires_at": None}
+    return {"open": expires > _now(), "expires_at": expires.isoformat()}
+
+
+async def _company_name() -> str:
+    doc = await db.company_settings.find_one({}, {"_id": 0, "company_name": 1}) or {}
+    return doc.get("company_name") or "Urban Space Builders"
+
+
+async def _lead_values(lead: dict, user: User) -> Dict[str, str]:
+    cf = lead.get("custom_fields") or {}
+    return {
+        "name": lead.get("name") or "",
+        "phone": lead.get("phone") or "",
+        "city": lead.get("city") or lead.get("address") or "",
+        "sales_person": lead.get("assigned_to_name") or user.name or "",
+        "company_name": await _company_name(),
+        "package_name": lead.get("package_name") or cf.get("package") or cf.get("package_name") or "",
+    }
+
+
+def _sendable(t: dict) -> Optional[str]:
+    """Why a template can't be sent to a lead (None = it can)."""
+    if t.get("status") != "APPROVED":
+        return "not approved yet"
+    if t.get("supported") is False:
+        return t.get("unsupported_reason") or "not supported"
+    if (t.get("header") or {}).get("format") == "IMAGE" and not t.get("image_url"):
+        return "image header — re-save it in Settings → WhatsApp Setup with the image"
+    return None
+
+
+def _render(body: str, values: List[str]) -> str:
+    def repl(m):
+        i = int(m.group(1)) - 1
+        return values[i] if 0 <= i < len(values) else m.group(0)
+    return re.sub(r"\{\{\s*(\d+)\s*\}\}", repl, body or "")
+
+
+def _message_view(m: dict) -> dict:
+    return {k: m.get(k) for k in ("message_id", "client_msg_id", "direction", "type", "text", "status", "error",
+                                  "timestamp", "sent_at", "delivered_at", "read_at", "failed_at", "template_name",
+                                  "sent_by_name", "profile_name", "wa_phone")}
+
+
+@router.get("/leads/{lead_id}/messages")
+async def lead_messages(lead_id: str, user: User = Depends(get_current_user)):
+    """The lead's WhatsApp conversation (oldest first). Opening it marks the
+    client's messages as read for the team."""
+    lead = await _lead_for_user(lead_id, user)
+    s = await _get_settings()
+    q = await _conversation_query(lead, s)
+    msgs = await db.wa_messages.find(q, {"_id": 0}).sort("timestamp", 1).to_list(2000)
+    unread = {**q, "direction": "in", "read_by_us": False}
+    await db.wa_messages.update_many(unread, {"$set": {"read_by_us": True, "read_by": user.user_id, "read_by_us_at": _iso()}})
+    phones = _lead_phones(lead, s)
+    return {
+        "configured": bool(s.get("access_token") and s.get("phone_number_id")),
+        "phone": phones[0] if phones else "",
+        "opted_out": bool(lead.get("wa_opt_out")),
+        "window": await _window(lead, s),
+        "messages": [_message_view(m) for m in msgs],
+    }
+
+
+@router.get("/leads/{lead_id}/templates")
+async def lead_templates(lead_id: str, user: User = Depends(get_current_user)):
+    """Approved templates with each variable pre-filled from this lead."""
+    lead = await _lead_for_user(lead_id, user)
+    values = await _lead_values(lead, user)
+    out = []
+    for t in await db.wa_templates.find({}, {"_id": 0}).sort("name", 1).to_list(1000):
+        why = _sendable(t)
+        if why == "not approved yet":
+            continue
+        var_map = (t.get("variable_map") or [])[:t.get("variable_count") or 0]
+        out.append({
+            "template_id": t["template_id"], "name": t["name"], "language": t.get("language"),
+            "category": t.get("category"), "body": t.get("body", ""), "footer": t.get("footer", ""),
+            "buttons": t.get("buttons") or [], "image_url": t.get("image_url", ""),
+            "variables": [{"source": src, "value": values.get(src, "") if src != "custom" else ""} for src in var_map],
+            "sendable": why is None, "reason": why or "",
+        })
+    return out
+
+
+class SendTemplate(BaseModel):
+    template_id: str
+    values: List[str] = []
+    client_msg_id: str
+
+
+class SendText(BaseModel):
+    text: str
+    client_msg_id: str
+
+
+async def _send(s: dict, payload: dict) -> dict:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(_graph(s, f"{s['phone_number_id']}/messages"), json=payload, headers=_auth(s))
+    data = resp.json() if resp.content else {}
+    if resp.status_code not in (200, 201) or not (data.get("messages") or [{}])[0].get("id"):
+        raise HTTPException(status_code=400, detail=_meta_error(data))
+    return data
+
+
+async def _prepare_send(lead_id: str, client_msg_id: str, user: User):
+    await _ensure_indexes()
+    lead = await _lead_for_user(lead_id, user)
+    s = await _get_settings()
+    _require_configured(s)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", client_msg_id or ""):
+        raise HTTPException(status_code=400, detail="Missing message id — refresh the page and try again")
+    dup = await db.wa_messages.find_one({"client_msg_id": client_msg_id}, {"_id": 0})
+    if dup:
+        return lead, s, None, dup  # double click / retry — already sent
+    if lead.get("wa_opt_out"):
+        raise HTTPException(status_code=400, detail="This client replied STOP — they've opted out of WhatsApp messages")
+    phones = _lead_phones(lead, s)
+    if not phones:
+        raise HTTPException(status_code=400, detail="This lead has no valid mobile number")
+    return lead, s, phones[0], None
+
+
+async def _record_out(lead: dict, user: User, to: str, client_msg_id: str, kind: str, text: str,
+                      data: dict, template_name: str = "") -> dict:
+    now = _iso()
+    doc = {
+        "message_id": data["messages"][0]["id"], "client_msg_id": client_msg_id, "wa_phone": to,
+        "direction": "out", "type": kind, "text": text, "template_name": template_name,
+        "status": "accepted", "timestamp": now, "sent_at": now, "lead_id": lead["lead_id"],
+        "sent_by": user.user_id, "sent_by_name": user.name, "read_by_us": True,
+    }
+    try:
+        await db.wa_messages.insert_one(doc)
+    except DuplicateKeyError:
+        pass
+    await db.leads.update_one({"lead_id": lead["lead_id"]}, {"$set": {"wa_last_sent_at": now}})
+    return _message_view(doc)
+
+
+@router.post("/leads/{lead_id}/send-template")
+async def send_template(lead_id: str, payload: SendTemplate, request: Request, user: User = Depends(get_current_user)):
+    lead, s, to, dup = await _prepare_send(lead_id, payload.client_msg_id, user)
+    if dup:
+        return _message_view(dup)
+    tpl = await db.wa_templates.find_one({"template_id": payload.template_id}, {"_id": 0})
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found — ask the Super Admin to sync templates")
+    why = _sendable(tpl)
+    if why:
+        raise HTTPException(status_code=400, detail=f"This template can't be sent: {why}")
+    n = tpl.get("variable_count") or 0
+    values = [" ".join(str(v or "").split())[:1000] for v in payload.values[:n]]
+    if len(values) < n or any(not v for v in values):
+        raise HTTPException(status_code=400, detail="Fill every field in the template before sending")
+    since = _iso(_now() - timedelta(hours=24))
+    sent_today = await db.wa_messages.count_documents({"direction": "out", "type": "template", "timestamp": {"$gte": since}})
+    if sent_today >= s["daily_send_cap"]:
+        raise HTTPException(status_code=429, detail=f"Daily WhatsApp limit reached ({s['daily_send_cap']} template messages in 24 hours)")
+
+    components = []
+    if (tpl.get("header") or {}).get("format") == "IMAGE":
+        components.append({"type": "header", "parameters": [{"type": "image", "image": {"link": tpl["image_url"]}}]})
+    if n:
+        components.append({"type": "body", "parameters": [{"type": "text", "text": v} for v in values]})
+    template = {"name": tpl["name"], "language": {"code": tpl.get("language") or "en"}}
+    if components:
+        template["components"] = components
+    data = await _send(s, {"messaging_product": "whatsapp", "to": to, "type": "template", "template": template})
+    return await _record_out(lead, user, to, payload.client_msg_id, "template", _render(tpl.get("body", ""), values),
+                             data, template_name=tpl["name"])
+
+
+@router.post("/leads/{lead_id}/send-text")
+async def send_text(lead_id: str, payload: SendText, user: User = Depends(get_current_user)):
+    lead, s, to, dup = await _prepare_send(lead_id, payload.client_msg_id, user)
+    if dup:
+        return _message_view(dup)
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Type a message")
+    if len(text) > 4096:
+        raise HTTPException(status_code=400, detail="Message is too long (4096 characters max)")
+    if not (await _window(lead, s))["open"]:
+        raise HTTPException(status_code=400, detail="More than 24 hours since the client's last message — send an approved template instead")
+    data = await _send(s, {"messaging_product": "whatsapp", "to": to, "type": "text",
+                           "text": {"body": text, "preview_url": False}})
+    return await _record_out(lead, user, to, payload.client_msg_id, "text", text, data)
+
+
+@router.get("/unread-counts")
+async def unread_counts(user: User = Depends(get_current_user)):
+    """{lead_id: unread client messages} for the leads this user can open."""
+    rows = await db.wa_messages.aggregate([
+        {"$match": {"direction": "in", "read_by_us": False, "lead_id": {"$nin": ["", None]}}},
+        {"$group": {"_id": "$lead_id", "n": {"$sum": 1}}},
+    ]).to_list(5000)
+    counts = {r["_id"]: r["n"] for r in rows}
+    role = _role(user)
+    if counts and role not in FULL_ACCESS_ROLES:
+        stage = {"sales": "sales", "pre_sales": "pre_sales"}.get(role)
+        if not stage:
+            return {"counts": {}, "total": 0}
+        mine = await db.leads.find({"lead_id": {"$in": list(counts)}, "assigned_to": user.user_id, "stage_type": stage},
+                                   {"_id": 0, "lead_id": 1}).to_list(5000)
+        keep = {m["lead_id"] for m in mine}
+        counts = {k: v for k, v in counts.items() if k in keep}
+    return {"counts": counts, "total": sum(counts.values())}
